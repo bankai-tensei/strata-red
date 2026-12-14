@@ -2460,7 +2460,9 @@ impl<'a> GpuModel<'a> {
 
     /// `step_rows` で全層をポインタテーブル経由の 1-launch バッチ経路で実行できるか。
     fn rows_batched(&self) -> bool {
-        self.gpu.kv_rows() && self.gpu.qsa_rows() && self.ple_ring.is_none() && self.rope_offset == 0
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let off = *OFF.get_or_init(|| std::env::var("STRATA_ROWS_BATCH").is_ok_and(|v| v == "0"));
+        !off && self.gpu.kv_rows() && self.gpu.qsa_rows() && self.ple_ring.is_none() && self.rope_offset == 0
     }
 
     /// The forward of `step_rows` (input in `x`) through this part and the parts after it, as `pass`. Each forward
@@ -5126,10 +5128,12 @@ impl<'a> GpuModel<'a> {
                     let at = |n: &str, r: usize, w: usize| p(n) + (4 * r * w) as u64;
                     let batched = self.rows_batched();
                     let row_tab = self.row_tab.addr() + (il * 2 * TMAX * 8) as u64;
-                    if !rows && nt > 1 { g.conv_seq(p("qkv"), conv[self.cur].addr(), conv_w.ptr, y_dst, channels, c.ssm_conv, nt, sc, self.nsnap)?; }
                     if mixer_gemm && !rows {
                         g.gemm_dense(qkv, nt, p("h"), ne, p("qkv"), channels, 0)?;
                         g.prequant_gemm_x(gate, nt, p("h"), ne)?;
+                        // conv_seq is two dependent passes on Vulkan (the second overwrites the state the first reads), and
+                        // a batch has no barrier between its dispatches: it runs before the batch, conv_silu inside it.
+                        if nt > 1 { g.conv_seq(p("qkv"), conv[self.cur].addr(), conv_w.ptr, y_dst, channels, c.ssm_conv, nt, sc, self.nsnap)?; }
                         g.batch(&mut || {
                             if nt == 1 { g.conv_silu(p("qkv"), conv[self.cur].addr(), conv_w.ptr, y_dst, channels, c.ssm_conv, nn, eps)?; }
                             g.gemm_dense(gate, nt, p("h"), ne, p("z"), c.ssm_d_inner, crate::backend::SAME_X)?;
@@ -5143,6 +5147,7 @@ impl<'a> GpuModel<'a> {
                         // One token with 128-wide heads: conv_silu also does the q and k l2 norms.
                         // Overlap conv_silu (reads "qkv", writes "y") with gate/beta/alpha GEMVs (read "hq", write "z"/"beta"/"g").
                         // conv_seq stays out of the batch (see above).
+                        if nt > 1 && !rows { g.conv_seq(p("qkv"), conv[self.cur].addr(), conv_w.ptr, y_dst, channels, c.ssm_conv, nt, sc, self.nsnap)?; }
                         g.batch(&mut || {
                             if rows && batched {
                                 let st: Vec<u64> = self.rows.iter().map(|&(sl, _)| conv[sl].addr()).collect();
