@@ -41,3 +41,23 @@ fn gguf_tokenizer_matches_tokenizer_json() {
     }
     assert!(differ.is_empty(), "{} vocab entries tokenize differently, first ids {:?}", differ.len(), &differ[..differ.len().min(10)]);
 }
+
+/// `--thinking-close wrap-up`: the injected text tokenizes with `</think>` as its one special token and decodes back
+/// to itself, so the reply text (and its reasoning / answer split) is what the Python strata server injects.
+/// Needs only the Qwen4 file (`STRATA_QWEN4`; the first shard of a split file holds the tokenizer). Skips when missing.
+#[test]
+fn thinking_wrap_up_tokens() {
+    use rusting_strata::chat::{THINK_WRAP_UP, THINK_WRAP_UP_SENTENCE};
+    let Some(m) = common::qwen4_path() else { return };
+    let g = Gguf::open(&m).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let close = tok.token_id("</think>").expect("no </think> token");
+    assert!(tok.is_special(close) || tok.decode(&[close]).unwrap() == "</think>");
+    let ids = tok.encode(THINK_WRAP_UP).unwrap();
+    assert_eq!(ids.iter().filter(|&&t| t == close).count(), 1, "{ids:?}");
+    assert_eq!(tok.decode(&ids).unwrap(), THINK_WRAP_UP);
+    let at = ids.iter().position(|&t| t == close).unwrap();
+    assert_eq!(tok.decode(&ids[..at]).unwrap(), format!("{THINK_WRAP_UP_SENTENCE}\n"));
+    assert_eq!(tok.decode(&ids[at + 1..]).unwrap(), "\n\n");
+    eprintln!("wrap-up: {} tokens {ids:?}", ids.len());
+}

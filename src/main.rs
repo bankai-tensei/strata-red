@@ -9,7 +9,7 @@ use rusting_strata::{detail, say, term};
 use rusting_strata::model::{Model, State};
 use rusting_strata::{backend, gpu_model::{GpuModel, rpc::Remote}};
 use rusting_strata::{config::ModelConfig, gguf::Gguf, hf, ops, ops::Sampler, quant::GgmlType, serve, tokenizer::Tokenizer};
-use rusting_strata::chat::{Hold, Jinja, Msg, Template, Think};
+use rusting_strata::chat::{Hold, Jinja, Msg, Template, Think, ThinkClose};
 use rusting_strata::vision::{self, VisionProjector};
 use serde_json::json;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -243,6 +243,17 @@ struct Engine {
     /// Cap tokens inside `<think>` in `chat` and `serve`, then inject `</think>\n\n` so the model answers immediately (0 = unlimited). A request's `thinking_budget` overrides it.
     #[arg(long, default_value_t = 0)]
     thinking_budget: usize,
+    /// What `--thinking-budget` injects when it runs out: `close` (`</think>\n\n` at once) or `wrap-up` (the Python
+    /// strata server's "\n\nI have thought about this long enough; time to give my answer.\n</think>\n\n", at a whole
+    /// character; the sentence stays in the reasoning, and with no room left to answer after it the reply ends there).
+    /// A request's `thinking_close` overrides it.
+    #[arg(long, value_name = "close|wrap-up", default_value = "close")]
+    thinking_close: rusting_strata::chat::ThinkClose,
+    /// Leave room for the answer, as the Python strata server does: without a thinking budget, a reply of at least
+    /// 1024 tokens (`max_tokens`, else the rest of the context) closes its thinking at that less a quarter (at least
+    /// 512, at most half); a budget that would leave less is cut down to it. A request's `thinking_answer_room` overrides it.
+    #[arg(long, default_value_t = false, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
+    thinking_answer_room: bool,
     /// `serve`: the reasoning effort of a request that names none, as its `reasoning_effort`: none, off, minimal,
     /// low, medium, high, xhigh, max, or a number from 0 to 0.99 (Inkling 2). A request's own value wins.
     #[arg(long, value_parser = parse_effort)]
@@ -1142,6 +1153,15 @@ impl Engine {
             lookup_cache_dynamic: self.lookup_cache_dynamic.clone(),
             n_vocab: 0,
         })
+    }
+    /// `decode`'s `think_cap` for a reply of at most `n` tokens: `open` (the prompt ends inside `<think>`), the request's
+    /// budget, close and answer room where it names them, else the server's (`--thinking-budget`, `--thinking-close`,
+    /// `--thinking-answer-room`).
+    fn think_cap(&self, open: bool, budget: Option<usize>, close: Option<ThinkClose>, answer_room: Option<bool>, n: usize)
+                 -> Option<(bool, usize, ThinkClose)> {
+        let budget = budget.unwrap_or(self.thinking_budget);
+        let budget = if answer_room.unwrap_or(self.thinking_answer_room) { rusting_strata::chat::answer_room_budget(budget, n) } else { budget };
+        Some((open, budget, close.unwrap_or(self.thinking_close)))
     }
     fn sampler(&self) -> Sampler {
         Sampler { temp: self.temp, top_k: self.top_k, top_p: self.top_p, min_p: self.min_p, rng: seed(self.seed), think_temp: self.think_temp, answer_temp: self.answer_temp,
@@ -2830,6 +2850,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     max_ctx,
                     sampler: engine.sampler(),
                     thinking_budget: engine.thinking_budget,
+                    thinking_close: engine.thinking_close,
+                    thinking_answer_room: engine.thinking_answer_room,
                     think_default: engine.think_default,
                     mmproj: mmproj.clone(),
                     draft_model: engine.draft_model.clone(),
@@ -2880,7 +2902,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let t1 = Instant::now();
             let (cpu0, split0) = (r.cpu_secs(), r.split_secs());
             let cap = room(&engine, n_prompt, n);
-            let think_cap = Some((prompt.trim_end().ends_with("<think>"), engine.thinking_budget));
+            let think_cap = engine.think_cap(prompt.trim_end().ends_with("<think>"), None, None, None, cap);
             let (out, _) = decode(&mut r, &tok, engine.mtp() > 0, &mut engine.sampler(), logits, cap, think_cap, &mut |t| { print!("{t}"); std::io::stdout().flush()?; Ok(false) })?;
             let (pp, tg) = ((t1 - t0).as_secs_f64(), t1.elapsed().as_secs_f64());
             if out.len() == cap && cap < n { eprint!("\n(stopped: the context is full at {} tokens; raise --ctx)", engine.ctx); }
@@ -3256,6 +3278,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     max_ctx,
                     sampler: engine.sampler(),
                     thinking_budget: engine.thinking_budget,
+                    thinking_close: engine.thinking_close,
+                    thinking_answer_room: engine.thinking_answer_room,
                     think_default: think,
                     mmproj: mmproj.clone(),
                     draft_model: engine.draft_model.clone(),
@@ -3359,13 +3383,13 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         }
                     },
                 };
-                let think_cap = Some((prompt.trim_end().ends_with("<think>"), engine.thinking_budget));
+                let cap = room(&engine, ids.len(), n);
+                let think_cap = engine.think_cap(prompt.trim_end().ends_with("<think>"), None, None, None, cap);
                 smp.hist.clear();  // the penalties count this reply only, not the earlier turns
                 // The reasoning is dim on a terminal; it starts in the prompt when the template opens the block itself.
                 let dim = term::out();
                 if dim && think_cap.is_some_and(|c| c.0) { print!("\x1b[2m"); }
                 let (h0, t0) = (r.expert_summary(), Instant::now());
-                let cap = room(&engine, ids.len(), n);
                 let (out, _) = decode(&mut r, &tok, engine.mtp() > 0, &mut smp, logits, cap, think_cap, &mut |t| {
                     if dim { print!("{}", t.replace("<think>", "\x1b[2m<think>").replace("</think>", "</think>\x1b[0m")); } else { print!("{t}"); }
                     std::io::stdout().flush()?;
@@ -5061,18 +5085,19 @@ fn dry_breakers(tok: &Tokenizer, model: &str) -> std::sync::Arc<Vec<bool>> {
 }
 
 /// Decoding of up to `n` tokens after `logits`; `emit` gets each new complete piece of text and returns true to stop.
-/// When `think_cap` is `Some((start_open, budget))` with `budget > 0`, forces `</think>\n\n` once `out.len() >= budget`
-/// while still inside a `<think>` block so the model proceeds directly to the answer.
+/// When `think_cap` is `Some((start_open, budget, close))` with `budget > 0`, forces `</think>\n\n` (`close`:
+/// `ThinkClose::WrapUp`, `chat::THINK_WRAP_UP`) once `out.len() >= budget` while still inside a `<think>` block so
+/// the model proceeds directly to the answer.
 /// Returns the tokens and whether an end-of-turn token or `emit` stopped it.
 fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut logits: Vec<f32>, n: usize,
-          think_cap: Option<(bool, usize)>,
+          think_cap: Option<(bool, usize, ThinkClose)>,
           emit: &mut dyn FnMut(&str) -> anyhow::Result<bool>) -> anyhow::Result<(Vec<u32>, bool)> {
     let eos = tok.eos_ids();
     // `ahead`: the next token when `spec_step` or `step_greedy` already picked it.
     // `start`: the first token whose text is not emitted yet (the text before it ends on a whole character).
     let (mut out, mut start, mut row, mut ahead, mut stopped) = (Vec::new(), 0, 0, None, false);
     let mut fed = Vec::new();  // the tokens the GPU model took, for `keep_reply`
-    let (mut in_think, budget) = think_cap.unwrap_or((false, 0));
+    let (mut in_think, budget, close) = think_cap.unwrap_or((false, 0, ThinkClose::Close));
     let (mut saw_close, mut tail) = (false, String::new());
     // A dynamic temperature follows the think/answer phase even without a budget.
     let base_temp = smp.temp;
@@ -5173,10 +5198,23 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             if out_text!() { stopped = true; if feed { r.step(next)?; } break 'outer; }
         }
         feed!();
-        if budget > 0 && in_think && !saw_close && out.len() >= budget && out.len() < n {
-            let close_str = if tail.ends_with('\n') { "</think>\n\n" } else { "\n</think>\n\n" };
-            let mut close_ids = tok.encode(close_str)?;
-            close_ids.truncate(n - out.len());
+        if budget > 0 && in_think && !saw_close && out.len() >= budget && out.len() < n
+            // The wrap-up waits for a clean point: the text so far out (a whole character), no `</think>` half written.
+            && (close == ThinkClose::Close || (start == out.len() && !rusting_strata::chat::ends_in_partial_think_close(&tail))) {
+            let close_ids = match close {
+                ThinkClose::Close => {
+                    let close_str = if tail.ends_with('\n') { "</think>\n\n" } else { "\n</think>\n\n" };
+                    let mut ids = tok.encode(close_str)?;
+                    ids.truncate(n - out.len());
+                    ids
+                }
+                ThinkClose::WrapUp => {
+                    let ids = tok.encode(rusting_strata::chat::THINK_WRAP_UP)?;
+                    // No room to answer after it: the reply ends here, at the budget ("length"), as in the Python server.
+                    if out.len() + ids.len() >= n { break 'outer; }
+                    ids
+                }
+            };
             if !close_ids.is_empty() {
                 // Forced, not picked: a grammar waiting for `</think>` has to see it. The blank lines after it are
                 // not part of the answer the grammar describes (JSON starts at its "{").
@@ -6055,7 +6093,8 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
             rusting_strata::gigachat4::ARCH => rusting_strata::gigachat4::chat::serve(&g, &tok, &name)?,
             rusting_strata::raon::ARCH => rusting_strata::raon::chat::serve(&g, &tok, &name)?,
             _ => rusting_strata::inkling2::chat::serve(&g, &tok, &name, rusting_strata::inkling2::chat::Inkling2Opts {
-                max_ctx: 0, sampler: engine.sampler(), thinking_budget: engine.thinking_budget, think_default: engine.think_default,
+                max_ctx: 0, sampler: engine.sampler(), thinking_budget: engine.thinking_budget, thinking_close: engine.thinking_close,
+                thinking_answer_room: engine.thinking_answer_room, think_default: engine.think_default,
                 mmproj, draft_model: engine.draft_model.clone(), ngram_cfg: engine.ngram_config()? })?,
         })
     } else {
@@ -6735,7 +6774,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     }
                 }
                 let mut last_stream_activity = Instant::now();
-                let think_cap = Some((think_open, req.thinking_budget.unwrap_or(e.thinking_budget)));
+                let think_cap = e.think_cap(think_open, req.thinking_budget, req.thinking_close, req.thinking_answer_room, n);
                 decode(r, tok, e.mtp() > 0, &mut smp, logits, n, think_cap, &mut |t| {
                     s.stats.lock().unwrap().live_tokens += 1;
                     // A client that left stops the reply (a stream notices on the next write; held text writes nothing).

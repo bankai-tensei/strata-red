@@ -4816,7 +4816,7 @@ impl<'a> GpuModel<'a> {
     }
 
     /// Force-feed `tokens` sequentially while keeping `MtpHead` (`row` / `pend` / `pos`) and `NgramDrafter`
-    /// synchronized with the KV cache. Used to inject `</think>\n\n` when `--thinking-budget` expires.
+    /// synchronized with the KV cache. Used to inject `</think>\n\n` (or the `--thinking-close wrap-up` text) when `--thinking-budget` expires.
     pub fn force_tokens(&mut self, tokens: &[u32], row: &mut usize) -> anyhow::Result<Vec<f32>> {
         let mut logits = Vec::new();
         for &t in tokens {

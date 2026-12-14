@@ -1277,6 +1277,131 @@ impl Hold {
     }
 }
 
+/// What a thinking budget (`--thinking-budget`, a request's `thinking_budget`) injects when it runs out:
+/// `--thinking-close`, a request's `thinking_close`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThinkClose {
+    /// `</think>\n\n` (after a newline when the thinking does not end on one), right at the budget: the model answers.
+    #[default]
+    Close,
+    /// [`THINK_WRAP_UP`], as the Python strata server's `reasoning_budget_tokens` does: a closing sentence that stays
+    /// in the reasoning, `</think>`, and the model answers. It waits for a clean point (a whole character, no
+    /// half-written `</think>`), and when the reply has no room left after it to answer, the reply ends at the budget
+    /// instead ("length").
+    WrapUp,
+}
+
+/// The text [`ThinkClose::WrapUp`] injects, byte for byte the Python strata server's `REASONING_WRAP_UP`.
+pub const THINK_WRAP_UP: &str = "\n\nI have thought about this long enough; time to give my answer.\n</think>\n\n";
+/// The sentence of [`THINK_WRAP_UP`] (what stays in the reasoning), for a model whose thinking ends some other way (Inkling 2).
+pub const THINK_WRAP_UP_SENTENCE: &str = "\n\nI have thought about this long enough; time to give my answer.";
+
+impl ThinkClose {
+    /// `close` or `wrap-up` (also `wrap_up`, `wrapup`).
+    pub fn parse(s: &str) -> Option<ThinkClose> {
+        match s.trim() {
+            "close" => Some(ThinkClose::Close),
+            "wrap-up" | "wrap_up" | "wrapup" => Some(ThinkClose::WrapUp),
+            _ => None,
+        }
+    }
+}
+
+impl std::str::FromStr for ThinkClose {
+    type Err = String;
+    fn from_str(s: &str) -> Result<ThinkClose, String> {
+        ThinkClose::parse(s).ok_or_else(|| format!("{s:?}: expected close or wrap-up"))
+    }
+}
+
+/// The thinking budget with room left for the answer (`--thinking-answer-room`, a request's `thinking_answer_room`),
+/// as the Python strata server does by default for a reply of at most `n` tokens: without a budget (0) and with `n`
+/// of at least 1024, the thinking gets `n` less the answer's reserve; a budget that would leave less than the reserve
+/// is cut down to `n` less it. The reserve: a quarter of `n`, at least 512, at most half of `n`.
+pub fn answer_room_budget(budget: usize, n: usize) -> usize {
+    let reserve = (n / 4).max(512).min(n / 2);
+    let budget = if budget == 0 && n >= 1024 { n - reserve } else { budget };
+    if budget > 0 && n > 0 && budget > n - reserve { (n - reserve).max(1) } else { budget }
+}
+
+/// Whether `text` ends with the start of `</think>` (`</`, `</thi`; not the whole tag), which the next token may complete.
+pub fn ends_in_partial_think_close(text: &str) -> bool {
+    const TAG: &str = "</think>";
+    (1..TAG.len()).any(|k| text.ends_with(&TAG[..k]))
+}
+
+#[cfg(test)]
+mod think_close_tests {
+    use super::*;
+
+    #[test]
+    fn parse_names() {
+        assert_eq!(ThinkClose::default(), ThinkClose::Close);
+        assert_eq!(ThinkClose::parse("close"), Some(ThinkClose::Close));
+        for s in ["wrap-up", "wrap_up", "wrapup", " wrap-up "] { assert_eq!(ThinkClose::parse(s), Some(ThinkClose::WrapUp), "{s}"); }
+        assert_eq!(ThinkClose::parse("WRAP-UP"), None);
+        assert_eq!("wrap-up".parse::<ThinkClose>(), Ok(ThinkClose::WrapUp));
+        assert!("stop".parse::<ThinkClose>().unwrap_err().contains("close or wrap-up"));
+    }
+
+    /// Byte for byte the Python server's `REASONING_WRAP_UP`; its sentence is what stays before `</think>`.
+    #[test]
+    fn wrap_up_text() {
+        assert_eq!(THINK_WRAP_UP, "\n\nI have thought about this long enough; time to give my answer.\n</think>\n\n");
+        assert_eq!(THINK_WRAP_UP.split("</think>").next().unwrap().trim_end_matches('\n'), THINK_WRAP_UP_SENTENCE);
+        assert_eq!(THINK_WRAP_UP.matches("</think>").count(), 1);
+    }
+
+    /// The reply split of a wrapped-up reply, whole and in pieces: the sentence ends the reasoning, the answer follows.
+    #[test]
+    fn wrap_up_splits_into_reasoning_and_answer() {
+        let reply = format!("Let me count.{THINK_WRAP_UP}4");
+        let want = (format!("Let me count.{THINK_WRAP_UP_SENTENCE}"), "4".to_string());
+        let mut t = Think::new(true);
+        let (mut r, mut a) = t.feed(&reply);
+        let (r2, a2) = t.finish();
+        r += &r2;
+        a += &a2;
+        assert_eq!((r, a), want);
+        // Token by token (a newline sent before `</think>` stays in the reasoning, as for the model's own close).
+        let mut t = Think::new(true);
+        let (mut r, mut a) = (String::new(), String::new());
+        for piece in ["Let me count.", "\n\n", "I have thought about this long enough; time to give my answer.", "\n", "</think>", "\n\n", "4"] {
+            let (x, y) = t.feed(piece);
+            r += &x;
+            a += &y;
+        }
+        let (x, y) = t.finish();
+        assert_eq!((r + &x, a + &y), (format!("{}\n", want.0), want.1));
+    }
+
+    #[test]
+    fn partial_think_close() {
+        for s in ["a <", "a </", "a </think", "</thin"] { assert!(ends_in_partial_think_close(s), "{s}"); }
+        for s in ["", "a", "a </think>", "a <b>", "a /"] { assert!(!ends_in_partial_think_close(s), "{s}"); }
+    }
+
+    /// The Python server's answer room (`answer_room` and #984): reserve max(512, n/4), at most n/2.
+    #[test]
+    fn answer_room() {
+        // No budget: from 1024 tokens on the thinking gets n less the reserve.
+        assert_eq!(answer_room_budget(0, 1023), 0);
+        assert_eq!(answer_room_budget(0, 1024), 512);
+        assert_eq!(answer_room_budget(0, 4096), 3072);
+        assert_eq!(answer_room_budget(0, 8192), 6144);
+        assert_eq!(answer_room_budget(0, 32768), 24576);
+        // A budget that leaves the reserve stays; one that does not is cut down.
+        assert_eq!(answer_room_budget(20, 3000), 20);
+        assert_eq!(answer_room_budget(5000, 300), 150);
+        assert_eq!(answer_room_budget(2048, 2048), 1536);
+        assert_eq!(answer_room_budget(10, 1), 1);
+        assert_eq!(answer_room_budget(10, 0), 10);
+        // No limit (the rest of a huge context): no overflow, and no practical budget.
+        assert!(answer_room_budget(0, usize::MAX) > usize::MAX / 2);
+        assert_eq!(answer_room_budget(4096, usize::MAX), 4096);
+    }
+}
+
 /// Splits a reply that starts inside an open think block into reasoning and answer at `</think>`,
 /// holding back a tail that could still become the tag.
 pub struct Think { open: bool, lead: bool, start: bool, rlead: bool, buf: String }

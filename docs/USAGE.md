@@ -294,12 +294,33 @@ the tokens of the reply, and not inside a tool call.
 |---|---|---|
 | `--think false` | on | Turns thinking off (`chat` and `serve`). |
 | `--thinking-budget N` | 0 (no limit) | Ends thinking after N tokens by inserting `</think>` (`chat` and `serve`). |
+| `--thinking-close close\|wrap-up` | `close` | What the budget inserts. See below. |
+| `--thinking-answer-room` | off | Leaves room for the answer in the reply's token limit. See below. |
 | `--reasoning-effort LEVEL` | none | `serve`: the `reasoning_effort` of a request that sends none. |
 | `--preserve-thinking false` | on | Follows the template. See [Prompt caching](#prompt-caching). |
 
 `--reasoning-effort` takes `none`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or a number from 0 to
 0.99 (Inkling 2). Any other value stops the start. `none` turns thinking off. The levels act only on models whose
 template reads one. Qwen4 takes `xhigh`, `high` and `low`.
+
+When the budget runs out, `--thinking-close close` inserts `</think>` and two newlines at once (a newline first when
+the thinking does not end on one). `--thinking-close wrap-up` inserts what the Python strata server's
+`reasoning_budget_tokens` does:
+
+```
+\n\nI have thought about this long enough; time to give my answer.\n</think>\n\n
+```
+
+It waits until the text so far ends on a whole character and not on part of `</think>`. The sentence stays in the
+reasoning (`reasoning_content`, the Anthropic `thinking` block), and the answer follows. Its tokens count in the reply
+and in `max_tokens`. When the reply has no room left after it for one more token, nothing is inserted and the reply
+ends at the budget (`finish_reason: "length"`). Inkling 2 closes its thinking block and opens a text block in both
+modes; with `wrap-up` the sentence comes first, unless less than 8 tokens or half of the room left would remain.
+
+`--thinking-answer-room` follows the Python strata server's default. The reserve is a quarter of the reply's limit
+(`max_tokens`, else the rest of the context), at least 512 tokens and at most half. Without a budget, a reply limit
+of 1024 tokens or more gets the limit less the reserve as its budget. A budget that leaves less than the reserve is
+cut down to the limit less the reserve.
 
 ### Chat template
 
@@ -508,6 +529,8 @@ reply comes after the model is freed: `{"status":"ok","success":true,"unloaded":
 | `chat_template_kwargs.enable_thinking` | Thinking on or off. Anthropic: `thinking: {"type": "enabled"}` or `{"type": "disabled"}`. |
 | `reasoning_effort` | `"none"` turns thinking off on every model. It has priority over `enable_thinking`. |
 | `thinking_budget`, `chat_template_kwargs.thinking_budget` | Overrides `--thinking-budget`. Anthropic: `thinking.budget_tokens`. |
+| `thinking_close`, `chat_template_kwargs.thinking_close` | `"close"` or `"wrap-up"`. Overrides `--thinking-close`. |
+| `thinking_answer_room`, `chat_template_kwargs.thinking_answer_room` | `true` or `false`. Overrides `--thinking-answer-room`. |
 | `chat_template_kwargs.preserve_thinking` | Overrides `--preserve-thinking`. |
 
 - `model`: replies in progress end first, and the request is answered after the load. An unknown name is answered by

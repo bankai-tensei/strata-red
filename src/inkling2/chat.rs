@@ -2,7 +2,7 @@
 //! A reply is a list of blocks, each `<|message_model|>`, a content token, the body and `<|end_message|>`; the model
 //! writes the block headers itself, so the prompt has no generation prefix.
 use super::forward::{Checkpoint, Inkling2Model};
-use crate::{chat::{Hold, Json, Msg}, gguf::Gguf, ops::Sampler, tokenizer::Tokenizer};
+use crate::{chat::{Hold, Json, Msg, ThinkClose}, gguf::Gguf, ops::Sampler, tokenizer::Tokenizer};
 use anyhow::{Context, bail, ensure};
 use std::io::{BufRead, Write};
 
@@ -12,6 +12,10 @@ pub struct Inkling2Opts {
     pub max_ctx: usize,
     pub sampler: Sampler,
     pub thinking_budget: usize,
+    /// What the budget injects when it runs out (`--thinking-close`; a request's `thinking_close`).
+    pub thinking_close: ThinkClose,
+    /// Leave the answer room in the reply's token limit (`--thinking-answer-room`, `chat::answer_room_budget`).
+    pub thinking_answer_room: bool,
     pub think_default: bool,
     pub mmproj: Option<std::path::PathBuf>,
     pub draft_model: Option<std::path::PathBuf>,
@@ -24,6 +28,8 @@ impl Default for Inkling2Opts {
             max_ctx: 0,
             sampler: Sampler::greedy(),
             thinking_budget: 0,
+            thinking_close: ThinkClose::Close,
+            thinking_answer_room: false,
             think_default: true,
             mmproj: None,
             draft_model: None,
@@ -33,6 +39,13 @@ impl Default for Inkling2Opts {
 }
 
 impl Inkling2Opts {
+    /// The thinking budget of a reply of at most `n` tokens: the request's (`budget`) or `thinking_budget`, with room
+    /// left for the answer (`chat::answer_room_budget`) when the request's `answer_room` or `thinking_answer_room` says so.
+    pub fn budget(&self, budget: Option<usize>, answer_room: Option<bool>, n: usize) -> usize {
+        let budget = budget.unwrap_or(self.thinking_budget);
+        if answer_room.unwrap_or(self.thinking_answer_room) { crate::chat::answer_room_budget(budget, n) } else { budget }
+    }
+
     /// Load `Inkling2Model` with optional `DsparkDrafter` (loaded before `Device::new` so its weights are counted in VRAM budget)
     /// and `NgramDrafter`.
     pub fn build_model<'a>(&self, g: &'a Gguf, tok: &Tokenizer) -> anyhow::Result<Inkling2Model<'a>> {
@@ -228,7 +241,13 @@ pub fn parse_call(body: &str) -> Option<(String, String)> {
 }
 
 /// Decode up to `n` tokens with `Sampler`, optional `thinking_budget` (0 = unlimited), and `stops` (`Hold`).
+/// At the budget the thinking block is closed and a text block opened (`<|end_message|><|message_model|><|content_text|>`);
+/// `ThinkClose::WrapUp` puts `chat::THINK_WRAP_UP_SENTENCE` before that, as thinking (`piece` gets it, and its tokens
+/// count in the result and in `n`), at a whole character. With less room left after the wrap-up than eight tokens or
+/// half of what is left, the plain close goes in instead (the Python server's short wrap-up); with no room for even
+/// one answer token, the reply ends at the budget.
 /// Returns `(tokens_generated, stopped_by_eos_or_stop_string)`.
+#[allow(clippy::too_many_arguments)]
 pub fn decode_with(
     m: &mut Inkling2Model,
     tok: &Tokenizer,
@@ -236,6 +255,7 @@ pub fn decode_with(
     n: usize,
     smp: &mut Sampler,
     thinking_budget: usize,
+    thinking_close: ThinkClose,
     stops: &[String],
     mut piece: impl FnMut(Part, bool, &str) -> bool,
 ) -> (usize, bool) {
@@ -255,6 +275,11 @@ pub fn decode_with(
     let close_think_ids = (thinking_budget > 0)
         .then(|| tok.encode(&format!("{END}{MODEL}{TEXT}")).unwrap_or_default())
         .filter(|v| !v.is_empty());
+    let wrap_ids = (thinking_budget > 0 && thinking_close == ThinkClose::WrapUp)
+        .then(|| tok.encode(crate::chat::THINK_WRAP_UP_SENTENCE).unwrap_or_default())
+        .filter(|v| !v.is_empty());
+    // The text of the thinking so far ends on a whole character (a clean point for the wrap-up).
+    let mut whole = true;
     let mut hold = (!stops.is_empty()).then(|| Hold::new(false, stops.to_vec()));
     // Text outside a block is content. `None`: inside a block header (the tool name of a call).
     let (mut part, mut start, mut buf, mut shown) = (Some(Part::Text), true, vec![], 0);
@@ -284,12 +309,13 @@ pub fn decode_with(
                 }
                 *h = Hold::new(false, stops.to_vec());
             }
-            (part, start, shown) = (p, true, 0);
+            (part, start, shown, whole) = (p, true, 0, true);
             buf.clear();
         } else if let Some(p) = part {
             if p == Part::Think { think_tokens += 1; }
             buf.push(next);
             let s = tok.decode(&buf).unwrap_or_default();
+            whole = !s.ends_with('\u{FFFD}');
             if !s.ends_with('\u{FFFD}') && s.len() > shown && s.is_char_boundary(shown) {
                 let delta = &s[shown..];
                 shown = s.len();
@@ -314,10 +340,25 @@ pub fn decode_with(
             && i < n
             && let Some(close_ids) = &close_think_ids
             && m.toks.len() + 1 + close_ids.len() < m.max_ctx
+            && (wrap_ids.is_none() || whole)
         {
+            // The wrap-up only with room to answer after it; else the plain close, and with no room even for that, the end.
+            let left = n - i;
+            let wrap = wrap_ids.as_ref().filter(|w| {
+                let extra = w.len() + close_ids.len();
+                left > extra && left - extra >= (left / 2).max(8) && m.toks.len() + 1 + extra < m.max_ctx
+            });
+            if wrap_ids.is_some() && left <= close_ids.len() { return (i, false); }
             pending.clear();
-            let mut seq = Vec::with_capacity(1 + close_ids.len());
+            let mut seq = Vec::with_capacity(1 + close_ids.len() + wrap.map_or(0, Vec::len));
             seq.push(next);
+            if let Some(w) = wrap {
+                if !piece(Part::Think, start, crate::chat::THINK_WRAP_UP_SENTENCE) { return (i, false); }
+                seq.extend_from_slice(w);
+                i += w.len();
+            }
+            // (With the wrap-up option the injected tokens count as generated ones, as in the main engine.)
+            if wrap_ids.is_some() { i += close_ids.len(); }
             seq.extend_from_slice(close_ids);
             let l = m.prefill(&seq);
             (part, start, shown) = (Some(Part::Text), true, 0);
@@ -484,7 +525,8 @@ pub fn chat_image_opts(
         let left = m.max_ctx - m.toks.len();
         let mut last = Part::Text;
         let mut smp = opts.sampler.clone();
-        (_, ended) = decode_with(&mut m, &tok, logits, n.min(left), &mut smp, opts.thinking_budget, &[], |p, start, s| {
+        let budget = opts.budget(None, None, n.min(left));
+        (_, ended) = decode_with(&mut m, &tok, logits, n.min(left), &mut smp, budget, opts.thinking_close, &[], |p, start, s| {
             if start && p != last {
                 let on = crate::term::out();
                 print!("{}", match p { Part::Think if on => "\x1b[2m", Part::Think => "", _ if last == Part::Think && on => "\x1b[0m\n", _ => "\n" });
@@ -576,14 +618,15 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
         if let Some(s) = q.seed { smp.rng = s.max(1); }
         smp.limit = crate::grammar::Constraint::new(q, tok)?;
 
-        let budget = q.thinking_budget.unwrap_or(opts.thinking_budget);
         let n = q.max_tokens.unwrap_or(usize::MAX).min(m.max_ctx - m.toks.len());
+        let budget = opts.budget(q.thinking_budget, q.thinking_answer_room, n);
+        let close = q.thinking_close.unwrap_or(opts.thinking_close);
         let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
         let tools = q.tool_calls && !q.tools.is_empty();
         let (mut content, mut reasoning, mut bodies) = (String::new(), String::new(), Vec::<String>::new());
         let mut alive = std::time::Instant::now();
         let d0 = m.drafts;
-        let (count, stopped) = decode_with(&mut m, tok, logits, n, &mut smp, budget, &q.stop, |p, start, s| {
+        let (count, stopped) = decode_with(&mut m, tok, logits, n, &mut smp, budget, close, &q.stop, |p, start, s| {
             let key = match p {
                 Part::Call if tools => {
                     if start { bodies.push(String::new()); }

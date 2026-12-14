@@ -710,6 +710,12 @@ pub struct ChatRequest {
     pub reasoning_effort: Option<String>,
     /// Maximum tokens allowed inside `<think>` before forcing `</think>\n\n` (0 = unlimited).
     pub thinking_budget: Option<usize>,
+    /// `thinking_close` (or `chat_template_kwargs.thinking_close`): what the budget injects, `"close"` or `"wrap-up"`;
+    /// the server's `--thinking-close` when absent.
+    pub thinking_close: Option<crate::chat::ThinkClose>,
+    /// `thinking_answer_room` (or `chat_template_kwargs.thinking_answer_room`): leave the answer room in the reply's
+    /// token limit (`chat::answer_room_budget`); the server's `--thinking-answer-room` when absent.
+    pub thinking_answer_room: Option<bool>,
     /// `chat_template_kwargs.preserve_thinking`; the server's `--preserve-thinking` when absent.
     pub preserve_thinking: Option<bool>,
     pub temperature: Option<f32>,
@@ -818,7 +824,19 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
             x => Some(x.as_u64().context("chat_template_kwargs.thinking_budget must be an integer >= 0")? as usize),
         },
     };
+    // The request's own field, else the same name in `chat_template_kwargs`.
+    let field = |k: &str| match &v[k] { Value::Null => (k.to_string(), &v["chat_template_kwargs"][k]), x => (k.to_string(), x) };
+    let thinking_close = match field("thinking_close") {
+        (_, Value::Null) => None,
+        (k, x) => Some(x.as_str().and_then(crate::chat::ThinkClose::parse)
+            .with_context(|| format!("{k} must be \"close\" or \"wrap-up\""))?),
+    };
+    let thinking_answer_room = match field("thinking_answer_room") {
+        (_, Value::Null) => None,
+        (k, x) => Some(x.as_bool().with_context(|| format!("{k} must be true or false"))?),
+    };
     Ok(ChatRequest { messages, tools, tool_calls, max_tokens, stream: v["stream"].as_bool().unwrap_or(false), include_usage, think, reasoning_effort, thinking_budget,
+        thinking_close, thinking_answer_room,
         preserve_thinking: v["chat_template_kwargs"]["preserve_thinking"].as_bool(),
         temperature: num("temperature", |f| f >= 0.0, "a number >= 0")?, think_temperature: num("think_temperature", |f| f >= 0.0, "a number >= 0")?, answer_temperature: num("answer_temperature", |f| f >= 0.0, "a number >= 0")?, top_k: int("top_k", 0)?.map(|n| n as usize),
         top_p: num("top_p", |f| f > 0.0 && f <= 1.0, "a number in (0, 1]")?,
@@ -1406,7 +1424,8 @@ pub fn messages_body(body: &[u8]) -> anyhow::Result<Vec<u8>> {
         Some("tool") => out.push(("tool_choice", obj(vec![("type", s("function")), ("function", obj(vec![("name", j.get("tool_choice").get("name").clone())]))]))),
         _ => {}
     }
-    for (from, to) in [("max_tokens", "max_tokens"), ("temperature", "temperature"), ("top_p", "top_p"), ("min_p", "min_p"), ("top_k", "top_k"), ("stop_sequences", "stop"), ("stream", "stream")] {
+    for (from, to) in [("max_tokens", "max_tokens"), ("temperature", "temperature"), ("top_p", "top_p"), ("min_p", "min_p"), ("top_k", "top_k"), ("stop_sequences", "stop"), ("stream", "stream"),
+                       ("thinking_close", "thinking_close"), ("thinking_answer_room", "thinking_answer_room")] {
         if !matches!(j.get(from), Json::Null) { out.push((to, j.get(from).clone())); }
     }
     match j.get("thinking").get("type").as_str() {
@@ -1503,6 +1522,31 @@ mod messages_tests {
         assert_eq!(mapped(r#","thinking":{"type":"enabled","budget_tokens":512}"#), (serde_json::json!(true), serde_json::json!(512)));
         assert_eq!(mapped(r#","thinking":{"type":"disabled"}"#), (serde_json::json!(false), serde_json::Value::Null));
         assert_eq!(mapped(""), (serde_json::Value::Null, serde_json::Value::Null));  // the server default
+    }
+
+    /// `thinking_close` and `thinking_answer_room`: top level, else in `chat_template_kwargs`; absent means the
+    /// server's flags; a bad value is an error; the Messages API passes them on.
+    #[test]
+    fn thinking_close_and_answer_room() {
+        use crate::chat::ThinkClose;
+        let req = |extra: &str| super::chat_request(format!(r#"{{"messages":[{{"role":"user","content":"hi"}}]{extra}}}"#).as_bytes());
+        let get = |extra: &str| { let q = req(extra).unwrap(); (q.thinking_close, q.thinking_answer_room) };
+        assert_eq!(get(""), (None, None));
+        assert_eq!(get(r#","thinking_close":null,"thinking_answer_room":null"#), (None, None));
+        assert_eq!(get(r#","thinking_close":"wrap-up""#), (Some(ThinkClose::WrapUp), None));
+        assert_eq!(get(r#","thinking_close":"wrap_up""#), (Some(ThinkClose::WrapUp), None));
+        assert_eq!(get(r#","thinking_close":"close","thinking_answer_room":true"#), (Some(ThinkClose::Close), Some(true)));
+        assert_eq!(get(r#","chat_template_kwargs":{"thinking_close":"wrap-up","thinking_answer_room":false}"#), (Some(ThinkClose::WrapUp), Some(false)));
+        // The top-level field wins over chat_template_kwargs.
+        assert_eq!(get(r#","thinking_close":"close","chat_template_kwargs":{"thinking_close":"wrap-up"}"#), (Some(ThinkClose::Close), None));
+        for bad in [r#","thinking_close":"stop""#, r#","thinking_close":1"#, r#","chat_template_kwargs":{"thinking_close":true}"#] {
+            let e = req(bad).err().unwrap().to_string();
+            assert!(e.contains("thinking_close must be \"close\" or \"wrap-up\""), "{bad}: {e}");
+        }
+        assert!(req(r#","thinking_answer_room":"yes""#).err().unwrap().to_string().contains("thinking_answer_room must be true or false"));
+        let anth = super::chat_request(&messages_body(br#"{"model":"m","max_tokens":8,"messages":[{"role":"user","content":"hi"}],
+            "thinking":{"type":"enabled","budget_tokens":64},"thinking_close":"wrap-up","thinking_answer_room":true}"#).unwrap()).unwrap();
+        assert_eq!((anth.thinking_budget, anth.thinking_close, anth.thinking_answer_room), (Some(64), Some(ThinkClose::WrapUp), Some(true)));
     }
 
     /// Interleaved text and image blocks in Anthropic `user` messages keep their original order.
