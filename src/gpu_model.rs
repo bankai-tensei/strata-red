@@ -912,6 +912,10 @@ pub struct GpuModel<'a> {
     rows: Vec<(usize, usize)>,
     /// Graph keys of the `step_rows` forwards, one per (slot, attention regime) list.
     row_keys: HashMap<Vec<(usize, bool)>, u64>,
+    /// `step_rows` の 1-launch バッチ実行用デバイスポインタテーブル (`[conv/kc, s/vc]` および QSA `[ring, pool]`)。
+    row_tab: Buf,
+    /// 直近 `row_tab` へ転送済みのスロット ID 列 (`kv_resize` 時にクリア)。
+    row_tab_slots: Vec<usize>,
     /// Tokens `step_rows` ran, for the placement cadence.
     row_tokens: usize,
     /// Share of a batch step's or prompt chunk's missed experts that the CPU runs (`prefill_chunk`).
@@ -1731,6 +1735,7 @@ impl<'a> GpuModel<'a> {
             Some(QsaBufs { ring: (0..ns).map(per).collect::<anyhow::Result<_>>()?, saved: (0..ns).map(per).collect::<anyhow::Result<_>>()?, score: gpu.zeros::<f32>(QSA_ROWS.max(TMAX) * nbs)?,
                            sel: gpu.zeros::<i32>(sel_rows * sst)?, mask: gpu.zeros::<u32>((rows * mw).max(1))?, top, nbs, sst, mw })
         } else { None };
+        let row_tab = gpu.zeros::<u64>(layers.len() * 2 * TMAX * if qsa_on { 2 } else { 1 })?;
         // Each slot's `save_state` copy, before the expert plan so that it leaves room for them (one slot allocates it
         // at its first `save_state`).
         let mut seqs: Vec<Seq> = (0..ns).map(|_| Seq { ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), ..Default::default() }).collect();
@@ -1903,7 +1908,7 @@ impl<'a> GpuModel<'a> {
         Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
-                      kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
+                      kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tab, row_tab_slots: Vec::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
     }
 
     /// Clear KV and recurrent state (and forget the `prefill_cached` prefix, whose KV this zeroes).
@@ -2393,6 +2398,7 @@ impl<'a> GpuModel<'a> {
             }
         }
         self.kv_cap[s] = new;
+        self.row_tab_slots.clear();
         g.sync()?;
         g.graph_clear()
     }
@@ -2452,6 +2458,11 @@ impl<'a> GpuModel<'a> {
         res
     }
 
+    /// `step_rows` で全層をポインタテーブル経由の 1-launch バッチ経路で実行できるか。
+    fn rows_batched(&self) -> bool {
+        self.gpu.kv_rows() && self.gpu.qsa_rows() && self.ple_ring.is_none() && self.rope_offset == 0
+    }
+
     /// The forward of `step_rows` (input in `x`) through this part and the parts after it, as `pass`. Each forward
     /// is graphed by its slots and attention regimes; the last part's is left running.
     fn rows_pass(&mut self, rows: &[(usize, u32, bool)], pos: &[usize]) -> anyhow::Result<()> {
@@ -2460,9 +2471,48 @@ impl<'a> GpuModel<'a> {
         self.gpu.put(&pos.iter().flat_map(|&p| [p as i32, seq as i32]).collect::<Vec<_>>(), &self.step_buf, 0)?;
         self.gpu.put(&pos.iter().flat_map(|&p| [p as i32 + self.rope_offset, seq as i32]).collect::<Vec<_>>(), &self.rope_buf, 0)?;
         self.rows = rows.iter().zip(pos).map(|(r, &p)| (r.0, p)).collect();
-        let id: Vec<_> = self.rows.iter().map(|&(sl, p)| (sl, gq_min(p, 1) == 0)).collect();
-        let n = self.row_keys.len() as u64;
-        let key = 1 << 63 | *self.row_keys.entry(id).or_insert(n);
+        let key = if self.rows_batched() {
+            let need_put = self.row_tab_slots.len() != self.rows.len()
+                || self.row_tab_slots.iter().zip(&self.rows).any(|(&a, &(b, _))| a != b);
+            if need_put {
+                let nl = self.layers.len();
+                let qsa_on = self.qsa.is_some();
+                let mut tab = vec![0u64; nl * 2 * TMAX * if qsa_on { 2 } else { 1 }];
+                for (il, l) in self.layers.iter().enumerate() {
+                    let base = il * 2 * TMAX;
+                    match &l.mixer {
+                        Mixer::Delta { conv, s, .. } => {
+                            for (r, &(sl, _)) in self.rows.iter().enumerate() {
+                                tab[base + 2 * r] = conv[sl].addr();
+                                tab[base + 2 * r + 1] = s[sl].addr();
+                            }
+                        }
+                        Mixer::Attn { kc, vc, qsa, .. } => {
+                            for (r, &(sl, _)) in self.rows.iter().enumerate() {
+                                tab[base + 2 * r] = kc[sl].addr();
+                                tab[base + 2 * r + 1] = vc[sl].addr();
+                            }
+                            if let (Some(a), Some(b)) = (qsa, &self.qsa) {
+                                let qbase = (nl + il) * 2 * TMAX;
+                                for (r, &(sl, _)) in self.rows.iter().enumerate() {
+                                    tab[qbase + 2 * r] = b.ring[sl].addr() + a.ring;
+                                    tab[qbase + 2 * r + 1] = a.pool[sl].addr();
+                                }
+                            }
+                        }
+                    }
+                }
+                self.gpu.put(&tab, &self.row_tab, 0)?;
+                self.row_tab_slots.clear();
+                self.row_tab_slots.extend(self.rows.iter().map(|&(sl, _)| sl));
+            }
+            // スロット ID や gq レジームに依存せず nt (1..=4) のみにキーを固定し、グラフ再キャプチャと上限枯渇を防ぐ
+            (1u64 << 63) | (nt as u64)
+        } else {
+            let id: Vec<_> = self.rows.iter().map(|&(sl, p)| (sl, gq_min(p, 1) == 0)).collect();
+            let n = self.row_keys.len() as u64;
+            (1u64 << 63) | *self.row_keys.entry(id).or_insert(n)
+        };
         if !self.lora_host { self.gpu.graph(key, &mut || self.forward(nt, 0, None))?; } else { self.forward(nt, 0, None)?; }
         if self.next.is_none() { return Ok(()); }
         self.gpu.sync()?;
@@ -5074,12 +5124,12 @@ impl<'a> GpuModel<'a> {
                     let (y_dst, b_dst, g_dst) = if save_snap { (y_sv, b_sv, g_sv) } else { (p("y"), p("beta"), p("g")) };
                     let nn = if (nt == 1 || rows) && dk == 128 { 2 * nk } else { 0 };
                     let at = |n: &str, r: usize, w: usize| p(n) + (4 * r * w) as u64;
+                    let batched = self.rows_batched();
+                    let row_tab = self.row_tab.addr() + (il * 2 * TMAX * 8) as u64;
+                    if !rows && nt > 1 { g.conv_seq(p("qkv"), conv[self.cur].addr(), conv_w.ptr, y_dst, channels, c.ssm_conv, nt, sc, self.nsnap)?; }
                     if mixer_gemm && !rows {
                         g.gemm_dense(qkv, nt, p("h"), ne, p("qkv"), channels, 0)?;
                         g.prequant_gemm_x(gate, nt, p("h"), ne)?;
-                        // conv_seq is two dependent passes on Vulkan (the second overwrites the state the first reads), and
-                        // a batch has no barrier between its dispatches: it runs before the batch, conv_silu inside it.
-                        if nt > 1 { g.conv_seq(p("qkv"), conv[self.cur].addr(), conv_w.ptr, y_dst, channels, c.ssm_conv, nt, sc, self.nsnap)?; }
                         g.batch(&mut || {
                             if nt == 1 { g.conv_silu(p("qkv"), conv[self.cur].addr(), conv_w.ptr, y_dst, channels, c.ssm_conv, nn, eps)?; }
                             g.gemm_dense(gate, nt, p("h"), ne, p("z"), c.ssm_d_inner, crate::backend::SAME_X)?;
@@ -5093,9 +5143,11 @@ impl<'a> GpuModel<'a> {
                         // One token with 128-wide heads: conv_silu also does the q and k l2 norms.
                         // Overlap conv_silu (reads "qkv", writes "y") with gate/beta/alpha GEMVs (read "hq", write "z"/"beta"/"g").
                         // conv_seq stays out of the batch (see above).
-                        if nt > 1 && !rows { g.conv_seq(p("qkv"), conv[self.cur].addr(), conv_w.ptr, y_dst, channels, c.ssm_conv, nt, sc, self.nsnap)?; }
                         g.batch(&mut || {
-                            if rows {
+                            if rows && batched {
+                                let st: Vec<u64> = self.rows.iter().map(|&(sl, _)| conv[sl].addr()).collect();
+                                g.conv_silu_rows_nn(p("qkv"), row_tab, &st, conv_w.ptr, p("y"), channels, c.ssm_conv, nn, eps)?;
+                            } else if rows {
                                 for (r, &(sl, _)) in self.rows.iter().enumerate() {
                                     g.conv_silu(at("qkv", r, channels), conv[sl].addr(), conv_w.ptr, at("y", r, channels), channels, c.ssm_conv, nn, eps)?;
                                 }
@@ -5112,7 +5164,11 @@ impl<'a> GpuModel<'a> {
                     }
                     if nn == 0 { g.l2_norm(y_dst, dk, 2 * nk, channels, nt * 2 * nk, eps)?; }
                     let scale = 1.0 / (dk as f32).sqrt();
-                    if rows {
+                    if rows && batched {
+                        let st: Vec<u64> = self.rows.iter().map(|&(sl, _)| s[sl].addr()).collect();
+                        g.deltanet_rows_gated(p("y"), row_tab, &st, p("beta"), p("g"), dt_bias.ptr, a.ptr, p("o"),
+                                              nk, nv, c.k_interleave, dk, dv, scale, channels)?;
+                    } else if rows {
                         g.batch(&mut || {
                             for (r, &(sl, _)) in self.rows.iter().enumerate() {
                                 g.deltanet(at("y", r, channels), s[sl].addr(), at("beta", r, nv), at("g", r, nv), dt_bias.ptr, a.ptr, at("o", r, c.ssm_d_inner),
@@ -5167,7 +5223,26 @@ impl<'a> GpuModel<'a> {
                     } else {
                         g.batch(&mut || { mv2(q, k, "qg", "kraw")?; mv(v, "h", ne, "v", kv) })?;
                     }
-                    if !self.rows.is_empty() {
+                    if !self.rows.is_empty() && self.rows_batched() && use_rope {
+                        let row_tab = self.row_tab.addr() + (il * 2 * TMAX * 8) as u64;
+                        let qsa_tab = self.row_tab.addr() + ((self.layers.len() + il) * 2 * TMAX * 8) as u64;
+                        g.rms_norm_rope_qk_rows(p("qg"), qs, qn.ptr, p("q"), nh, p("kraw"), kn.ptr, p("k"), nkv,
+                                                hd, eps, c.n_rot, step, c.rope_base, p("v"), row_tab, nt)?;
+                        let (sel, sst) = match (qsa, &self.qsa) {
+                            (Some(a), Some(b)) => {
+                                mv2(&a.qp, &a.kp, "iq", "ik")?;
+                                g.qsa_pool_rows(p("ik"), qsa_tab, a.kn.ptr, step, nt, c.n_rot, c.rope_base, eps)?;
+                                g.rms_norm(p("iq"), QSA_D, a.qn.ptr, p("iqn"), QSA_D, QSA_D, nt * QSA_H, eps)?;
+                                g.rope_neox_rows(p("iqn"), QSA_D, QSA_H, nt, c.n_rot, rope, c.rope_base)?;
+                                g.qsa_select_rows(p("iqn"), qsa_tab, b.score.addr(), b.sel.addr(), step, nt, b.nbs, b.top, b.sst)?;
+                                (b.sel.addr(), b.sst)
+                            }
+                            _ => (0, 0),
+                        };
+                        g.attn_rows_qsa(p("q"), if c.q_gate { p("qg") } else { 0 }, p("att"), p("attp"), step, nh, nkv, hd,
+                                        1.0 / (hd as f32).sqrt(), crate::backend::att_gqa_min(), nt, sel, sst, sink_addr, win, row_tab)?;
+                        mv(o, rot("att", nh * hd, 0)?, nh * hd, "mix", ne)?;
+                    } else if !self.rows.is_empty() {
                         // One token per slot (`step_rows`): each row reads and extends its own slot's KV.
                         let at = |n: &str, r: usize, w: usize| p(n) + (4 * r * w) as u64;
                         g.batch(&mut || {

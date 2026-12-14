@@ -843,6 +843,11 @@ __device__ __forceinline__ void quant8(float4 a, float4 c, int i, signed char* q
         for (int j = 0; j < 8; j++) if (fabsf(vv[j]) == mx && si > i + j) { sv = vv[j]; si = i + j; }
         q8k_scale(sv, si, d, id);
     }
+#elif STRATA_HIP
+    // RDNA DPP で 4 レーングループ内の最大値を直接交換する (shfl_xor による LDS 経由を回避)
+    mx = fmaxf(mx, xor_lanes<1>(mx));
+    mx = fmaxf(mx, xor_lanes<2>(mx));
+    float d = mx / 127.0f, id = mx > 0.0f ? 127.0f / mx : 0.0f;
 #else
     mx = fmaxf(mx, __shfl_xor_sync(m, mx, 1));
     mx = fmaxf(mx, __shfl_xor_sync(m, mx, 2));
@@ -4811,36 +4816,70 @@ extern "C" __global__ void hc_mix_q(const float* xn, const float* g, float* out,
 
 #if STRATA_HIP
 // The Q8_0 `up` GEMV of a hyper-connection read (g = W lo) and then hc_mix_q in one launch, with the bits of the two
-// (HIP: one launch fewer a read). grid = (n / 32, tokens): a block owns 32 mixed values of one token. It quantizes the
-// token's lo as gemv_q8_0 does, computes rows c * n + i0 .. + 32 of each stream c with gemv_q8_0's row helpers into
-// shared memory, where hc_mix_q reads g, then 4 lanes mix 8 values each and quantize the 32 as hc_mix_q does.
-// Shared memory: cols + cols / 8 bytes (x and its scales), then hc * 32 floats. cols % 256 == 0, n % 32 == 0.
-extern "C" __global__ void hc_up_mix_q8_0(const u8* w, const float* lo, int cols, float sc, const float* xn, float* out,
-                                          int n, int hc, signed char* xq, int nt) {
-    extern __shared__ __align__(16) signed char sx[];
-    const float* xd = (const float*)(sx + cols);
-    float* sg = (float*)(sx + cols + cols / 8);
-    int t = blockIdx.y, i0 = blockIdx.x * 32;
-    quant_x<false>(lo + (size_t)t * cols, cols, sx, (float*)(sx + cols));
-    int nw = blockDim.x >> 5, warp = threadIdx.x >> 5;
-    size_t rb = ROWB(cols, 272);
+// (HIP: one launch fewer a read).
+// grid = (n / 32, 1) (2 <= nt <= 4) では重み W を 1 回だけ読んで全 nt トークンを同時計算する (-267 MB/step)。
+// grid = (n / 32, nt) (nt == 1 または旧トグル STRATA_HC_SHARED=0) は従来の 1 トークン/ブロック経路を維持する。
+template <int NT>
+__device__ __forceinline__ void hc_up_mix_run(const u8* w, const signed char* sx, const float* xd, float* sg,
+                                              int n, int hc, int i0, int cols, float sc, size_t rb, int nw, int warp) {
+    int ys = hc * 32;
     for (int k = 0; k < hc; k++) {
         const u8* wk = w + ((size_t)k * n + i0) * rb;
         float* yk = sg + k * 32;
         int row = warp;
-        for (; row + 3 * nw < 32; row += 4 * nw) gemv_rows_q<8, 272, false, QS<8>, 4>(wk + row * rb, rb, nw, sx, xd, yk, row, cols, sc);
-        for (; row + nw < 32; row += 2 * nw) gemv_rows_q<8, 272, false, QS<8>, 2>(wk + row * rb, rb, nw, sx, xd, yk, row, cols, sc);
-        for (; row < 32; row += nw) gemv_row_q<8, 272, false, QS<8>>(wk + row * rb, sx, xd, yk, row, cols, sc);
+        for (; row + 3 * nw < 32; row += 4 * nw) gemv_rows_qn<8, 272, false, 4, NT>(wk + row * rb, rb, nw, sx, xd, yk, ys, row, cols, sc);
+        for (; row + nw < 32; row += 2 * nw) gemv_rows_qn<8, 272, false, 2, NT>(wk + row * rb, rb, nw, sx, xd, yk, ys, row, cols, sc);
+        for (; row < 32; row += nw) gemv_row_qn<8, 272, false, NT>(wk + row * rb, sx, xd, yk, ys, row, cols, sc);
     }
+}
+
+extern "C" __global__ void hc_up_mix_q8_0(const u8* w, const float* lo, int cols, float sc, const float* xn, float* out,
+                                          int n, int hc, signed char* xq, int nt) {
+    extern __shared__ __align__(16) signed char sx[];
+    int i0 = blockIdx.x * 32;
+    int nw = blockDim.x >> 5, warp = threadIdx.x >> 5;
+    size_t rb = ROWB(cols, 272);
+    if (gridDim.y > 1 || nt == 1) {
+        const float* xd = (const float*)(sx + cols);
+        float* sg = (float*)(sx + cols + cols / 8);
+        int t = blockIdx.y;
+        quant_x<false>(lo + (size_t)t * cols, cols, sx, (float*)(sx + cols));
+        for (int k = 0; k < hc; k++) {
+            const u8* wk = w + ((size_t)k * n + i0) * rb;
+            float* yk = sg + k * 32;
+            int row = warp;
+            for (; row + 3 * nw < 32; row += 4 * nw) gemv_rows_q<8, 272, false, QS<8>, 4>(wk + row * rb, rb, nw, sx, xd, yk, row, cols, sc);
+            for (; row + nw < 32; row += 2 * nw) gemv_rows_q<8, 272, false, QS<8>, 2>(wk + row * rb, rb, nw, sx, xd, yk, row, cols, sc);
+            for (; row < 32; row += nw) gemv_row_q<8, 272, false, QS<8>>(wk + row * rb, sx, xd, yk, row, cols, sc);
+        }
+        __syncthreads();
+        if (threadIdx.x >= 4) return;
+        int i = i0 + threadIdx.x * 8;
+        size_t b = (size_t)t * hc * n + i;
+        float4 a = make_float4(0.0f, 0.0f, 0.0f, 0.0f), c = a;
+        for (int k = 0; k < hc; k++) hc_mix8(a, c, xn + b + (size_t)k * n, sg + k * 32 + threadIdx.x * 8, hc);
+        float* o = out + (size_t)t * n + i;
+        *(float4*)o = a; *(float4*)(o + 4) = c;
+        quant8(a, c, i, xq + (size_t)t * n, (float*)(xq + (size_t)nt * n) + t * (n / 32), 0xFu);
+        return;
+    }
+    const float* xd = (const float*)(sx + nt * cols);
+    float* sg = (float*)(sx + nt * (cols + cols / 8));
+    for (int t = 0; t < nt; t++)
+        quant_x<false>(lo + (size_t)t * cols, cols, sx + t * cols, (float*)(sx + nt * cols) + t * (cols >> 5));
+    if (nt == 2) hc_up_mix_run<2>(w, sx, xd, sg, n, hc, i0, cols, sc, rb, nw, warp);
+    else if (nt == 3) hc_up_mix_run<3>(w, sx, xd, sg, n, hc, i0, cols, sc, rb, nw, warp);
+    else hc_up_mix_run<4>(w, sx, xd, sg, n, hc, i0, cols, sc, rb, nw, warp);
     __syncthreads();
-    if (threadIdx.x >= 4) return;
-    int i = i0 + threadIdx.x * 8;
+    if (threadIdx.x >= 4 * nt) return;
+    int t = threadIdx.x >> 2, l4 = threadIdx.x & 3;
+    int i = i0 + l4 * 8;
     size_t b = (size_t)t * hc * n + i;
     float4 a = make_float4(0.0f, 0.0f, 0.0f, 0.0f), c = a;
-    for (int k = 0; k < hc; k++) hc_mix8(a, c, xn + b + (size_t)k * n, sg + k * 32 + threadIdx.x * 8, hc);
+    for (int k = 0; k < hc; k++) hc_mix8(a, c, xn + b + (size_t)k * n, sg + ((size_t)t * hc + k) * 32 + l4 * 8, hc);
     float* o = out + (size_t)t * n + i;
     *(float4*)o = a; *(float4*)(o + 4) = c;
-    quant8(a, c, i, xq + (size_t)t * n, (float*)(xq + (size_t)nt * n) + t * (n / 32), 0xFu);
+    quant8(a, c, i, xq + (size_t)t * n, (float*)(xq + (size_t)nt * n) + t * (n / 32), (1u << (4 * nt)) - 1u);
 }
 #endif
 
@@ -8918,6 +8957,229 @@ extern "C" __global__ void __launch_bounds__(1024) qsa_sel_write(const float* sc
     for (int p = 4 * nb + tid; p <= pos; p += blockDim.x) sel[1 + 4 * top + p - 4 * nb] = p;
     if (tid == 0) sel[0] = 4 * top + pos + 1 - 4 * nb;
     for (int i = tid; i < QSEL_PUB; i += blockDim.x) row[i] = 0;
+}
+
+// ---- step_rows 向け 1-launch バッチ化カーネル（QSA・NEOX RoPE） ----
+// qsa_pool の 1 トークン/行バッチ版: grid = (1, nt), block = 128。qtab[2*r] = ring[sl], qtab[2*r+1] = pool[sl]。
+extern "C" __global__ void qsa_pool_rows(const float* ik, const u64* qtab, const float* w, const int* step,
+                                         int n_rot, float base, float eps) {
+    int r = blockIdx.y, d = threadIdx.x, p0 = step[2 * r], b = p0 / 4;
+    const float* ikr = ik + (size_t)r * QSA_D;
+    float* ring = (float*)qtab[2 * r];
+    float* pool = (float*)qtab[2 * r + 1];
+    __shared__ float sx[QSA_D];
+    if (4 * b + 4 <= p0 + 1) {
+        float x = 0.0f;
+        for (int m = 0; m < 4; m++) {
+            int p = 4 * b + m;
+            x += (p >= p0 ? ikr[d] : ring[(p & 31) * QSA_D + d]) / 4.0f;
+        }
+        float ss = block_sum(x * x);
+        sx[d] = x * (1.0f / sqrtf(ss / QSA_D + eps)) * w[d];
+        __syncthreads();
+        int half = n_rot / 2, i = d < half ? d : d - half;
+        float y = sx[d];
+        if (d < n_rot) {
+            double theta = (double)(4 * b) * pow((double)base, -2.0 * i / n_rot);
+            float s = (float)sin(theta), c = (float)cos(theta);
+            y = d < half ? sx[d] * c - sx[d + half] * s : sx[d - half] * s + sx[d] * c;
+        }
+        pool[(size_t)b * QSA_D + d] = y;
+    }
+    ring[(p0 & 31) * QSA_D + d] = ikr[d];
+}
+
+// rope_neox の行独立位置版: grid = (nt, 1), block = n_rot / 2。各行 r は位置 step[2*r] で回転する。
+extern "C" __global__ void rope_neox_rows(float* x, int stride, int per, int n_rot, const int* step, float base) {
+    int r = blockIdx.x, pos = step[2 * r], i = threadIdx.x, half = n_rot / 2;
+    if (i >= half) return;
+    double theta = (double)pos * pow((double)base, -2.0 * i / n_rot);
+    float s = (float)sin(theta), c = (float)cos(theta);
+    for (int hd = 0; hd < per; hd++) {
+        float* h = x + (size_t)(r * per + hd) * stride;
+        float a = h[i], b = h[i + half];
+        h[i] = a * c - b * s;
+        h[i + half] = a * s + b * c;
+    }
+}
+
+// qsa_score の行独立 pool 版: grid = (gx, nt), block = 256。qtab[2*r+1] = pool[sl]。
+extern "C" __global__ void qsa_score_rows(const float* q, const u64* qtab, float* score, const int* step,
+                                          int nbs, int top) {
+    __shared__ float4 sq[QSA_H * QSA_D / 4];
+    int r = blockIdx.y, pos = step[2 * r], nb = (pos + 1) / 4, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (nb <= top) return;
+    const float4* qr = (const float4*)(q + (size_t)r * QSA_H * QSA_D);
+    for (int i = threadIdx.x; i < QSA_H * QSA_D / 4; i += blockDim.x) sq[i] = qr[i];
+    __syncthreads();
+    const float* pool = (const float*)qtab[2 * r + 1];
+    for (int b = blockIdx.x * 8 + w; b < nb; b += gridDim.x * 8) {
+        float4 k = *(const float4*)(pool + (size_t)b * QSA_D + 4 * lane);
+        float s = 0.0f;
+        for (int h = 0; h < QSA_H; h++) {
+            float4 qv = sq[h * (QSA_D / 4) + lane];
+            s += fmaxf(warp_sum(qsa_dot4(qv, k)), 0.0f);
+        }
+        if (lane == 0) score[(size_t)r * nbs + b] = s / sqrtf((float)QSA_D);
+    }
+}
+
+// qsa_select の行独立位置版 (mw=0, win=0): grid = (nt, 1), block = 1024。
+extern "C" __global__ void __launch_bounds__(1024) qsa_select_rows(const float* score, int* sel, const int* step,
+                                                                   int nbs, int top, int sst) {
+    int r = blockIdx.x, pos = step[2 * r], nb = (pos + 1) / 4, tid = threadIdx.x;
+    const unsigned* u = (const unsigned*)score + (size_t)r * nbs;
+    sel += (size_t)r * sst;
+    if (nb <= top) {
+        if (tid == 0) sel[0] = -1;
+        return;
+    }
+    __shared__ int hist[256];
+    __shared__ unsigned sthr;
+    __shared__ int skk;
+    unsigned thr = 0, hi = 0;
+    int kk = top;
+    for (int sh = 24; sh >= 0; sh -= 8) {
+        for (int i = tid; i < 256; i += blockDim.x) hist[i] = 0;
+        __syncthreads();
+        for (int i = tid; i < nb; i += blockDim.x) if ((u[i] & hi) == thr) atomicAdd(&hist[(u[i] >> sh) & 255], 1);
+        __syncthreads();
+        if (tid == 0) {
+            int bin = 255;
+            for (; bin > 0 && kk > hist[bin]; bin--) kk -= hist[bin];
+            sthr = thr | (unsigned)bin << sh; skk = kk;
+        }
+        __syncthreads();
+        thr = sthr; kk = skk; hi |= 255u << sh;
+        __syncthreads();
+    }
+    int cs = (nb + blockDim.x - 1) / blockDim.x, i0 = min(nb, tid * cs), i1 = min(nb, i0 + cs), gt = 0, eq = 0, tg, te;
+    for (int i = i0; i < i1; i++) { gt += u[i] > thr; eq += u[i] == thr; }
+    gt = block_scan(gt, &tg);
+    eq = block_scan(eq, &te);
+    for (int i = i0; i < i1; i++) {
+        bool take = u[i] > thr || (u[i] == thr && eq < kk);
+        if (take) {
+            int o = gt + min(eq, kk);
+            for (int m = 0; m < 4; m++) sel[1 + 4 * o + m] = 4 * i + m;
+        }
+        gt += u[i] > thr; eq += u[i] == thr;
+    }
+    for (int p = 4 * nb + tid; p <= pos; p += blockDim.x) sel[1 + 4 * top + p - 4 * nb] = p;
+    if (tid == 0) sel[0] = 4 * top + pos + 1 - 4 * nb;
+}
+
+// ---- 重複エキスパート集約 Q4_K GEMV (HIP Graph 対応デバイス上グルーピング) ----
+// grp: kt グループ x 6 int ([slot, cnt(1..4), k0, k1, k2, k3])。空きグループは slot = -1。
+extern "C" __global__ void moe_group(const int* slots, int kt, int* grp) {
+    if (threadIdx.x != 0) return;
+    int ng = 0;
+    for (int u = 0; u < kt; u++) grp[u * 6] = -1;
+    for (int k = 0; k < kt; k++) {
+        int s = slots[k];
+        if (s < 0) continue;
+        int found = -1;
+        for (int u = 0; u < ng; u++) {
+            if (grp[u * 6] == s && grp[u * 6 + 1] < 4) { found = u; break; }
+        }
+        if (found < 0) {
+            found = ng++;
+            grp[found * 6] = s;
+            grp[found * 6 + 1] = 1;
+            grp[found * 6 + 2] = k;
+        } else {
+            int c = grp[found * 6 + 1];
+            grp[found * 6 + 2 + c] = k;
+            grp[found * 6 + 1] = c + 1;
+        }
+    }
+}
+
+template <int NR, int CNT>
+__device__ __forceinline__ void moe_grp_rows_k4(const u8* __restrict__ w, size_t rowb, int nw,
+                                                const signed char* const xs[CNT], const float* const xd[CNT],
+                                                float* y, const int ks[CNT], int rows, int row, int cols) {
+    int lane = threadIdx.x & 31;
+    float acc[NR][CNT] = {};
+    for (int s = 0; s < (cols >> 8); s++) {
+        QR<12> raw[NR];
+#pragma unroll
+        for (int r = 0; r < NR; r++) raw[r].load(w + (size_t)r * nw * rowb + (size_t)s * 144, lane);
+        int2 xqv[CNT]; float dxv[CNT]; int xsum[CNT];
+#pragma unroll
+        for (int j = 0; j < CNT; j++) {
+            xqv[j] = *(const int2*)(xs[j] + s * 256 + lane * 8);
+            dxv[j] = xd[j][s * 8 + (lane >> 2)];
+            xsum[j] = __dp4a(0x01010101, xqv[j].x, __dp4a(0x01010101, xqv[j].y, 0));
+        }
+        __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+        for (int r = 0; r < NR; r++) {
+            int lo, hi; float d, m = 0.0f;
+            raw[r].dec(lane, lo, hi, d, m);
+#pragma unroll
+            for (int j = 0; j < CNT; j++) {
+                acc[r][j] += d * dxv[j] * (float)__dp4a(lo, xqv[j].x, __dp4a(hi, xqv[j].y, 0));
+                acc[r][j] -= m * dxv[j] * (float)xsum[j];
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < NR; r++)
+#pragma unroll
+        for (int j = 0; j < CNT; j++) {
+            float a = warp_sum(acc[r][j]);
+            if (lane == 0) y[(size_t)ks[j] * rows + row + r * nw] = a;
+        }
+}
+
+template <int CNT>
+__device__ __forceinline__ void moe_grp_run_k4(const u8* __restrict__ we, size_t rb, int nw, int r0, int r1,
+                                               int rows, int cols, int xg, int nt_xq, const signed char* xq,
+                                               const int* g, float* y) {
+    int ks[CNT];
+    const signed char* xs[CNT];
+    const float* xd[CNT];
+    const float* xd_base = (const float*)(xq + (size_t)nt_xq * cols);
+#pragma unroll
+    for (int j = 0; j < CNT; j++) {
+        int kj = g[2 + j];
+        int tj = kj / xg;
+        ks[j] = kj;
+        xs[j] = xq + (size_t)tj * cols;
+        xd[j] = xd_base + tj * (cols >> 5);
+    }
+    int row = r0;
+    for (; row + nw < r1; row += 2 * nw) moe_grp_rows_k4<2, CNT>(we + row * rb, rb, nw, xs, xd, y, ks, rows, row, cols);
+    for (; row < r1; row += nw) moe_grp_rows_k4<1, CNT>(we + row * rb, rb, nw, xs, xd, y, ks, rows, row, cols);
+}
+
+extern "C" __global__ void moe_gemv_grp_q4_k(const u8* w, const int* grp, long long stride, int xg, int nt_xq,
+                                             float* y, int rows, int cols, int rpw, long long w2, long long y2,
+                                             const signed char* xq) {
+    int u = blockIdx.y;
+    const int* g = grp + u * 6;
+    int e = g[0];
+    if (e < 0) return;
+    int cnt = g[1];
+    const u8* we = w + (size_t)e * stride + blockIdx.z * w2;
+    y = (float*)((char*)y + blockIdx.z * y2);
+    int nw = blockDim.x >> 5, warp = threadIdx.x >> 5;
+    int r0 = blockIdx.x * nw * rpw + warp, r1 = min(rows, r0 - warp + nw * rpw);
+    size_t rb = ROWB(cols, 144);
+    if (cnt == 1) {
+        int k0 = g[2], t = k0 / xg, row = r0;
+        const signed char* xs = xq + (size_t)t * cols;
+        const float* xd = (const float*)(xq + (size_t)nt_xq * cols) + t * (cols >> 5);
+        float* yk = y + (size_t)k0 * rows;
+        for (; row + 3 * nw < r1; row += 4 * nw) gemv_rows_q<12, 144, false, QS<12>, 4>(we + row * rb, rb, nw, xs, xd, yk, row, cols);
+        for (; row + nw < r1; row += 2 * nw) gemv_rows_q<12, 144, false, QS<12>, 2>(we + row * rb, rb, nw, xs, xd, yk, row, cols);
+        for (; row < r1; row += nw) gemv_row_q<12, 144, false, QS<12>>(we + row * rb, xs, xd, yk, row, cols);
+        return;
+    }
+    if (cnt == 2) moe_grp_run_k4<2>(we, rb, nw, r0, r1, rows, cols, xg, nt_xq, xq, g, y);
+    else if (cnt == 3) moe_grp_run_k4<3>(we, rb, nw, r0, r1, rows, cols, xg, nt_xq, xq, g, y);
+    else moe_grp_run_k4<4>(we, rb, nw, r0, r1, rows, cols, xg, nt_xq, xq, g, y);
 }
 #endif
 

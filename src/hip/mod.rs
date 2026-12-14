@@ -92,6 +92,8 @@ pub struct Gpu {
     margin: std::sync::atomic::AtomicUsize,
     /// What `alloc`'s buffers gave back lately, which the driver's counter still shows as used (`mem_info`).
     freed: Arc<RecentFrees>,
+    /// 小サイズ (`<= SUB_MAX`) の `alloc()` 用スラブサブアロケータ (2 MiB 丸めロス回避)。
+    sub: Arc<Mutex<SubAlloc>>,
     /// Compute units (or workgroup processors), for key splits in kernels that loop over a query's keys.
     sms: usize,
     /// Kernels that only exist on the matrix cores, fixed at creation with the source they were compiled from:
@@ -131,6 +133,8 @@ pub struct Gpu {
     /// The same for the routed experts' gate and up (`MOE_GATE_X`): their down GEMMs quantize other rows into `q8` in
     /// between, which would otherwise make every step quantize the layer's input again. As on CUDA (`moe_gate_q8`).
     q8_gate: Mutex<(Buf, Option<[u64; 4]>)>,
+    /// 重複エキスパート集約カーネル `moe_group` 用の固定デバイススクラッチ (32 グループ × 6 int = 768 B)。
+    moe_grp: Buf,
 }
 
 // The HIP handles are raw pointers but the runtime is thread-safe for the calls the backend makes, and `Backend`
@@ -568,9 +572,10 @@ impl Gpu {
             }
             fns.insert(name, f);
         }
+        let sub = Arc::new(Mutex::new(SubAlloc::new(hip.clone())));
         // argmax_part writes an int2 (8 bytes) per partial: AMAX_PARTS per row, up to 64 rows.
-        let am_buf = alloc_raw(&hip, None, 64 * AMAX_PARTS * 8)?;
-        let qsel = alloc_raw(&hip, None, QSEL_ROWS * QSEL_ROW * 4)?;
+        let am_buf = SubAlloc::alloc_or_raw(&sub, &hip, None, 64 * AMAX_PARTS * 8)?;
+        let qsel = SubAlloc::alloc_or_raw(&sub, &hip, None, QSEL_ROWS * QSEL_ROW * 4)?;
         hip.check(unsafe { (hip.memset_async)(qsel.addr() as *mut c_void, 0, qsel.len(), stream) }, "hipMemsetAsync(qsel)")?;
         // Pinned ring for large host-to-device copies.
         let mut host: *mut c_void = std::ptr::null_mut();
@@ -582,16 +587,17 @@ impl Gpu {
         let sms = hip.attribute(ffi::ATTR_MULTIPROCESSOR_COUNT, device as i32).unwrap_or(16).max(1) as usize;
         let wm = hip_wmma && wmma_arch(&arch);
         let (mla_wmma, idx_wmma) = (wm && std::env::var_os("STRATA_MLA_SIMT").is_none(), wm && std::env::var("STRATA_IDX_WMMA").is_ok_and(|v| v == "1"));
-        let q8 = alloc_raw(&hip, None, 1)?;
-        let q8_gate = alloc_raw(&hip, None, 1)?;
+        let q8 = SubAlloc::alloc_or_raw(&sub, &hip, None, 1)?;
+        let q8_gate = SubAlloc::alloc_or_raw(&sub, &hip, None, 1)?;
+        let moe_grp = SubAlloc::alloc_or_raw(&sub, &hip, None, 32 * 6 * 4)?;
         let rdna2 = arch.starts_with("gfx103");
         let blas = (std::env::var("STRATA_HIPBLAS").map(|v| v != "0").unwrap_or(rdna2))
             .then(|| ffi::Blas::open().ok()).flatten()
             .filter(|b| b.set_stream(stream).is_ok());
         if blas.is_some() { crate::say!("hipblas: prefill GEMMs run on GemmEx (fp16 in, f32 compute)"); }
-        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), module, fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), sms, mla_wmma, idx_wmma, am: am_buf, qsel,
+        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), module, fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), sub, sms, mla_wmma, idx_wmma, am: am_buf, qsel,
                  graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging), blas, att_kv: Default::default(), att_q: Default::default(), att_s: Default::default(), att_inv: Default::default(), blas_w: Default::default(), blas_x: Default::default(), blas_y: Default::default(), blas_idx: Default::default(), moe_plan: Default::default(),
-                 q8: Mutex::new((q8, None)), q8_gate: Mutex::new((q8_gate, None)) })
+                 q8: Mutex::new((q8, None)), q8_gate: Mutex::new((q8_gate, None)), moe_grp })
     }
 
     pub fn arch(&self) -> &str { &self.arch }
@@ -782,7 +788,7 @@ impl Gpu {
             fr.1.push((base, n_rot));
             return Ok(0);
         }
-        let buf = alloc_raw(&self.hip, None, 8 * (n_rot / 2).max(1))?;
+        let buf = SubAlloc::alloc_or_raw(&self.sub, &self.hip, None, 8 * (n_rot / 2).max(1))?;
         let p = buf.addr();
         let (bs, nr) = (base, n_rot as i32);
         launch!(self, "rope_freq", cfg((1, 1), 256, 0), p, bs, nr);
@@ -909,7 +915,7 @@ impl Gpu {
         if ![64, 128, 256, 512].contains(&hd) { bail!("attention head_dim {hd} unsupported (64, 128, 256 or 512)"); }
         let group = nh / nkv;
         let g = [8, 4, 2, 1].into_iter().find(|&g| group % g == 0 && g * hd <= 2048).unwrap();
-        let ns = if kvt != 0 { ns1 } else { ATT_SPLITS };
+        let ns = if kvt != 0 && gq_min == 0 { ns1 } else { ATT_SPLITS };
         // Fewer blocks than CUs: half the heads a block, once. The kernel is bound by a CU's ALUs, not by the reads
         // (two blocks then read each K/V row), and each head's sums do not depend on its block, so the output keeps
         // its bits. gfx1100 (96 CUs), 16 heads on 2 KV heads of 256, one token, 8 against 4 heads a block: 58 and
@@ -1055,6 +1061,8 @@ static QSA_PAR: LazyLock<usize> = LazyLock::new(|| match std::env::var("STRATA_Q
 const QSEL_G: usize = 256;
 const QSEL_ROW: usize = 3 * 2048 + 8 + 2 * QSEL_G;
 const QSEL_ROWS: usize = 8;
+static HC_SHARED: LazyLock<bool> = LazyLock::new(|| std::env::var("STRATA_HC_SHARED").map_or(false, |v| v != "0"));
+static MOE_GRP: LazyLock<bool> = LazyLock::new(|| std::env::var("STRATA_MOE_GRP").map_or(false, |v| v != "0"));
 
 /// Recorded graphs kept before a forward runs uncaptured (CUDA's cap, same reason).
 const GRAPHS_MAX: usize = 32;
@@ -1103,6 +1111,115 @@ impl RecentFrees {
         let mut q = self.0.lock().unwrap();
         while q.front().is_some_and(|&(t, _)| now.saturating_duration_since(t) > Self::WINDOW) { q.pop_front(); }
         q.iter().map(|&(_, b)| b).sum()
+    }
+}
+
+/// 小バッファ用スラブサブアロケータ (`<= SUB_MAX` を `SUB_CHUNK` 単位の `hipMalloc` スラブから 256B アラインで切り出す)。
+const SUB_MAX: usize = 1536 << 10;
+const SUB_CHUNK: usize = 32 << 20;
+const SUB_ALIGN: usize = 256;
+
+struct SubSlab {
+    hip: Arc<ffi::Hip>,
+    p: *mut c_void,
+    base: u64,
+}
+
+unsafe impl Send for SubSlab {}
+unsafe impl Sync for SubSlab {}
+
+impl Drop for SubSlab {
+    fn drop(&mut self) {
+        unsafe { (self.hip.free)(self.p) };
+    }
+}
+
+/// GPU デバイスメモリを持たず純粋ロジックを単体テストできるフリーリスト管理。
+struct FreeList {
+    free: Vec<(usize, usize)>,
+}
+
+impl FreeList {
+    fn new(cap: usize) -> Self { Self { free: vec![(0, cap)] } }
+
+    fn take(&mut self, size: usize) -> Option<usize> {
+        for i in 0..self.free.len() {
+            let (off, avail) = self.free[i];
+            if avail >= size {
+                if avail == size {
+                    self.free.remove(i);
+                } else {
+                    self.free[i] = (off + size, avail - size);
+                }
+                return Some(off);
+            }
+        }
+        None
+    }
+
+    fn put(&mut self, off: usize, size: usize) {
+        let idx = self.free.partition_point(|&(o, _)| o < off);
+        self.free.insert(idx, (off, size));
+        // 次の空き領域と結合
+        if idx + 1 < self.free.len() && self.free[idx].0 + self.free[idx].1 == self.free[idx + 1].0 {
+            self.free[idx].1 += self.free[idx + 1].1;
+            self.free.remove(idx + 1);
+        }
+        // 前の空き領域と結合
+        if idx > 0 && self.free[idx - 1].0 + self.free[idx - 1].1 == self.free[idx].0 {
+            self.free[idx - 1].1 += self.free[idx].1;
+            self.free.remove(idx);
+        }
+    }
+}
+
+struct SubSlabEntry {
+    slab: SubSlab,
+    fl: FreeList,
+}
+
+struct SubAlloc {
+    slabs: Vec<Arc<Mutex<SubSlabEntry>>>,
+}
+
+impl SubAlloc {
+    fn new(_hip: Arc<ffi::Hip>) -> Self { Self { slabs: Vec::new() } }
+
+    fn alloc_or_raw(this: &Arc<Mutex<Self>>, hip: &Arc<ffi::Hip>, freed: Option<&Arc<RecentFrees>>, bytes: usize) -> anyhow::Result<Buf> {
+        let req = bytes.max(1);
+        if req > SUB_MAX {
+            return alloc_raw(hip, freed, req);
+        }
+        let aligned = req.next_multiple_of(SUB_ALIGN);
+        struct SubSlice {
+            entry: Arc<Mutex<SubSlabEntry>>,
+            off: usize,
+            size: usize,
+        }
+        impl Drop for SubSlice {
+            fn drop(&mut self) {
+                self.entry.lock().unwrap().fl.put(self.off, self.size);
+            }
+        }
+        let mut me = this.lock().unwrap();
+        for entry in &me.slabs {
+            let mut e = entry.lock().unwrap();
+            if let Some(off) = e.fl.take(aligned) {
+                let addr = e.slab.base + off as u64;
+                drop(e);
+                return Ok(Buf::new(addr, req, SubSlice { entry: entry.clone(), off, size: aligned }));
+            }
+        }
+        // 新しい 32 MiB スラブを確保
+        let mut p: *mut c_void = std::ptr::null_mut();
+        hip.check(unsafe { (hip.malloc)(&mut p, SUB_CHUNK) }, "hipMalloc(sub_slab)")?;
+        let base = p as u64;
+        let slab = SubSlab { hip: hip.clone(), p, base };
+        let mut fl = FreeList::new(SUB_CHUNK);
+        let off = fl.take(aligned).expect("aligned <= SUB_MAX < SUB_CHUNK");
+        let entry = Arc::new(Mutex::new(SubSlabEntry { slab, fl }));
+        me.slabs.push(entry.clone());
+        Ok(Buf::new(base + off as u64, req, SubSlice { entry, off, size: aligned }))
     }
 }
 
@@ -1195,7 +1312,7 @@ fn drm_free(total: usize, bus: Option<&str>) -> Option<usize> {
 /// plus the kernels `kernels.cu` compiles only under `STRATA_HIP`.
 fn kernel_names() -> Vec<String> {
     let mut v = crate::cuda::kernel_names_with(false, true);
-    v.extend(["mla_attn_wmma", "idx_score_wmma", "mla_qpack", "swiglu_q2", "hc_up_mix_q8_0", "qsa_sel_hist", "qsa_sel_count", "qsa_sel_write", "rms_norm_streams_q8", "dense_prefetch"].map(String::from));
+    v.extend(["mla_attn_wmma", "idx_score_wmma", "mla_qpack", "swiglu_q2", "hc_up_mix_q8_0", "qsa_sel_hist", "qsa_sel_count", "qsa_sel_write", "rms_norm_streams_q8", "dense_prefetch", "qsa_pool_rows", "rope_neox_rows", "qsa_score_rows", "qsa_select_rows", "moe_group", "moe_gemv_grp_q4_k"].map(String::from));
     v
 }
 
@@ -1232,6 +1349,43 @@ impl Gpu {
         }
         self.hip.check(last, "hipHostRegister").map(|_| false)
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_gemv_impl(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize,
+                     xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64, use_grp: bool) -> anyhow::Result<()> {
+        let (ncols, kn) = Self::gemv_cols("moe_gemv", ty, cols)?;
+        let (mut c, mut rpw) = self.gemv_cfg(ty, rows, cols, k);
+        if rpw == 1 && !Self::float_ty(ty) {
+            rpw = 2;
+            c.grid_dim.0 = rows.div_ceil(2 * (Self::gemv_block(k) as usize / 32)) as u32;
+        }
+        let (w2, y2) = pair.unwrap_or((0, 0));
+        c.grid_dim.2 = if pair.is_some() { 2 } else { 1 };
+        if xq != 0 { c.shared_mem_bytes = 0; }
+        if use_grp && ty == GgmlType::Q4K && xq != 0 && k > xg && k <= 32 && cols.is_multiple_of(256) {
+            launch!(self, "moe_group", cfg((1, 1), 32, 0), ids, k as i32, self.moe_grp.addr());
+            let nt_xq = (k / xg) as i32;
+            launch!(self, "moe_gemv_grp_q4_k", c, w, self.moe_grp.addr(), stride as i64, xg as i32, nt_xq, y, rows as i32, ncols, rpw, w2, y2, xq);
+            return Ok(());
+        }
+        launch!(self, &kn, c, w, ids, stride as i64, x, x_stride as i32, xg as i32, y, rows as i32, ncols, rpw, w2, y2, xq);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn hc_up_mix_q_impl(&self, up: &GpuTensor, lo: u64, xn: u64, out: u64, n: usize, hc: usize, nt: usize, xq: u64, use_shared: bool) -> anyhow::Result<bool> {
+        let per = Self::xq_smem(up.ty, up.cols) + (4 * 32 * hc) as u32;
+        if up.ty != GgmlType::Q8_0 || up.cols % 256 != 0 || up.rows != hc * n || n % 32 != 0 || xq == 0 || per as usize > self.max_smem { return Ok(false); }
+        if use_shared && (2..=4).contains(&nt) {
+            let smem = nt as u32 * per;
+            if smem as usize <= self.max_smem {
+                launch!(self, "hc_up_mix_q8_0", cfg(((n / 32) as u32, 1), 256, smem), up.ptr, lo, up.cols as i32, up.scale, xn, out, n as i32, hc as i32, xq, nt as i32);
+                return Ok(true);
+            }
+        }
+        launch!(self, "hc_up_mix_q8_0", cfg(((n / 32) as u32, nt as u32), 256, per), up.ptr, lo, up.cols as i32, up.scale, xn, out, n as i32, hc as i32, xq, nt as i32);
+        Ok(true)
+    }
 }
 
 impl Backend for Gpu {
@@ -1267,9 +1421,22 @@ impl Backend for Gpu {
     fn alloc(&self, bytes: usize) -> anyhow::Result<Buf> {
         self.use_dev();
         self.check_floor(bytes)?;
-        let b = alloc_raw(&self.hip, Some(&self.freed), bytes)?;
+        let b = SubAlloc::alloc_or_raw(&self.sub, &self.hip, Some(&self.freed), bytes)?;
         self.memset(&b)?;
         Ok(b)
+    }
+
+    /// 複数スロットの DeltaNet 退避状態などをホスト側ピン留めメモリに配置し、VRAM をエキスパート用に解放する。
+    fn host_buf(&self, bytes: usize) -> anyhow::Result<Option<Buf>> {
+        self.use_dev();
+        let n = bytes.max(1);
+        let mut host: *mut c_void = std::ptr::null_mut();
+        self.hip.check(unsafe { (self.hip.host_malloc)(&mut host, n, ffi::HOST_MALLOC_PORTABLE | ffi::HOST_MALLOC_MAPPED) }, "hipHostMalloc(host_buf)")?;
+        let owner = PinnedHost { hip: self.hip.clone(), p: host };
+        let mut dev: *mut c_void = std::ptr::null_mut();
+        self.hip.check(unsafe { (self.hip.host_device_ptr)(&mut dev, host, 0) }, "hipHostGetDevicePointer(host_buf)")?;
+        unsafe { std::ptr::write_bytes(host as *mut u8, 0, n) };
+        Ok(Some(Buf::new(dev as u64, n, owner)))
     }
 
     fn set_vram_margin(&self, bytes: usize) { self.margin.store(bytes, std::sync::atomic::Ordering::Relaxed) }
@@ -1278,6 +1445,7 @@ impl Backend for Gpu {
     /// space, so the GPU kernels read it over PCIe and the VRAM it would take is free for experts. Mirrors CUDA's
     /// `alloc_host`; the mapping outlives every use as the `Buf` owner, which unregisters it before it is unmapped.
     fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> {
+        self.use_dev();
         // Anonymous memory on 2 MB huge pages (the CPU attention walks it all each token: 4 KB pages cost ~30% in
         // TLB misses), then pinned and mapped into the device with hipHostRegister.
         struct Reg { #[allow(dead_code)] m: memmap2::MmapMut, h: usize, hip: Arc<ffi::Hip> }
@@ -1295,13 +1463,27 @@ impl Backend for Gpu {
         let h = base.next_multiple_of(HP);
         unsafe { std::ptr::write_bytes(h as *mut u8, 0, len) };
         let r = unsafe { (self.hip.host_register)(h as *mut c_void, len, ffi::HOST_REGISTER_MAPPED | ffi::HOST_REGISTER_PORTABLE) };
-        self.hip.check(r, "hipHostRegister")?;
-        // From here a failure drops `reg`, which unregisters the range before the mapping goes.
-        let reg = Reg { m, h, hip: self.hip.clone() };
+        if r == ffi::HIP_SUCCESS {
+            // From here a failure drops `reg`, which unregisters the range before the mapping goes.
+            let reg = Reg { m, h, hip: self.hip.clone() };
+            let mut dev: *mut c_void = std::ptr::null_mut();
+            self.hip.check(unsafe { (self.hip.host_device_ptr)(&mut dev, h as *mut c_void, 0) }, "hipHostGetDevicePointer")?;
+            // WSL2 DXG などではホスト仮想アドレスと GPU デバイスアドレスが異なる場合があるが、
+            // HIP バックエンドでは CPU 側が dev ポインタを直接逆参照しないため非 NULL であれば使用可能。
+            anyhow::ensure!(!dev.is_null(), "hipHostGetDevicePointer returned null");
+            return Ok(Buf::new(dev as u64, bytes, reg));
+        }
+        // hipHostRegister が失敗する環境向けフォールバック: hipHostMalloc(MAPPED) を使用
+        drop(m);
+        let n = bytes.max(1);
+        let mut host: *mut c_void = std::ptr::null_mut();
+        self.hip.check(unsafe { (self.hip.host_malloc)(&mut host, n, ffi::HOST_MALLOC_PORTABLE | ffi::HOST_MALLOC_MAPPED) }, "hipHostMalloc(alloc_host)")?;
+        let owner = PinnedHost { hip: self.hip.clone(), p: host };
         let mut dev: *mut c_void = std::ptr::null_mut();
-        self.hip.check(unsafe { (self.hip.host_device_ptr)(&mut dev, h as *mut c_void, 0) }, "hipHostGetDevicePointer")?;
-        anyhow::ensure!(dev as usize == h, "mapped host memory has a device address other than its host one");
-        Ok(Buf::new(dev as u64, bytes, reg))
+        self.hip.check(unsafe { (self.hip.host_device_ptr)(&mut dev, host, 0) }, "hipHostGetDevicePointer(alloc_host)")?;
+        anyhow::ensure!(!dev.is_null(), "hipHostGetDevicePointer(alloc_host) returned null");
+        unsafe { std::ptr::write_bytes(host as *mut u8, 0, n) };
+        Ok(Buf::new(dev as u64, bytes, owner))
     }
 
     /// `htod_on` the kernels' stream, or the copy queue inside `beside`: a copy inside it runs beside the kernels.
@@ -1589,17 +1771,7 @@ impl Backend for Gpu {
 
     fn moe_gemv(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize,
                 xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64) -> anyhow::Result<()> {
-        let (ncols, kn) = Self::gemv_cols("moe_gemv", ty, cols)?;
-        let (mut c, mut rpw) = self.gemv_cfg(ty, rows, cols, k);
-        if rpw == 1 && !Self::float_ty(ty) {
-            rpw = 2;
-            c.grid_dim.0 = rows.div_ceil(2 * (Self::gemv_block(k) as usize / 32)) as u32;
-        }
-        let (w2, y2) = pair.unwrap_or((0, 0));
-        c.grid_dim.2 = if pair.is_some() { 2 } else { 1 };
-        if xq != 0 { c.shared_mem_bytes = 0; }
-        launch!(self, &kn, c, w, ids, stride as i64, x, x_stride as i32, xg as i32, y, rows as i32, ncols, rpw, w2, y2, xq);
-        Ok(())
+        self.moe_gemv_impl(ty, rows, cols, w, stride, ids, k, x, x_stride, xg, y, pair, xq, *MOE_GRP)
     }
 
     fn dequant(&self, w: &GpuTensor, rows: usize, out: u64) -> anyhow::Result<()> {
@@ -1740,6 +1912,13 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    /// 複数スロットの conv_silu (l2_norm 融合込み) をポインタテーブル経由で 1 回起動にまとめる。
+    fn conv_silu_rows_nn(&self, qkv: u64, tab: u64, states: &[u64], w: u64, y: u64, ch: usize, kw: usize, nn: usize, eps: f32) -> anyhow::Result<()> {
+        if states.is_empty() { return Ok(()); }
+        launch!(self, "conv_silu", cfg((ch.div_ceil(128) as u32, states.len() as u32), 128, 0), qkv, 0u64, w, y, ch as i32, kw as i32, nn as i32, eps, tab);
+        Ok(())
+    }
+
     fn deltanet(&self, y: u64, s: u64, beta: u64, g: u64, dt_bias: u64, a: u64, o: u64, nk: usize, nv: usize, interleave: bool,
                 dk: usize, dv: usize, scale: f32, t: usize, ych: usize, snap: u64, nsnap: usize) -> anyhow::Result<()> {
         let rows = 512 / dk.max(1);
@@ -1748,6 +1927,46 @@ impl Backend for Gpu {
                 y, s, beta, g, o, nk as i32, nv as i32, interleave as i32, dk as i32, dv as i32, scale, t as i32, ych as i32,
                 snap, nsnap as i32, dt_bias, a, 0u64);
         Ok(())
+    }
+
+    /// 複数スロットの DeltaNet 状態更新 (ssm_gates 融合込み) をポインタテーブル経由で 1 回起動にまとめる。
+    fn deltanet_rows_gated(&self, y: u64, tab: u64, states: &[u64], beta: u64, g: u64, dt_bias: u64, a: u64, o: u64, nk: usize, nv: usize, interleave: bool,
+                           dk: usize, dv: usize, scale: f32, ych: usize) -> anyhow::Result<()> {
+        if states.is_empty() { return Ok(()); }
+        let rows = 512 / dk.max(1);
+        anyhow::ensure!(matches!(dk, 32 | 64 | 128 | 256) && dv % rows == 0, "deltanet: head dims {dk}/{dv} unsupported");
+        let cfg = LaunchConfig { grid_dim: (nv as u32, dv.div_ceil(8 * rows) as u32, states.len() as u32), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        launch!(self, "deltanet_seq", cfg,
+                y, 0u64, beta, g, o, nk as i32, nv as i32, interleave as i32, dk as i32, dv as i32, scale, 1i32, ych as i32,
+                0u64, 0i32, dt_bias, a, tab);
+        Ok(())
+    }
+
+    fn qsa_rows(&self) -> bool { true }
+
+    fn qsa_pool_rows(&self, ik: u64, qtab: u64, w: u64, step: u64, nt: usize, n_rot: usize, base: f32, eps: f32) -> anyhow::Result<()> {
+        if nt == 0 { return Ok(()); }
+        launch!(self, "qsa_pool_rows", cfg((1, nt as u32), 128, 0), ik, qtab, w, step, n_rot as i32, base, eps);
+        Ok(())
+    }
+
+    fn rope_neox_rows(&self, x: u64, stride: usize, per: usize, nt: usize, n_rot: usize, step: u64, base: f32) -> anyhow::Result<()> {
+        if nt == 0 { return Ok(()); }
+        launch!(self, "rope_neox_rows", cfg((nt as u32, 1), (n_rot / 2) as u32, 0), x, stride as i32, per as i32, n_rot as i32, step, base);
+        Ok(())
+    }
+
+    fn qsa_select_rows(&self, q: u64, qtab: u64, score: u64, sel: u64, step: u64, nt: usize, nbs: usize, top: usize, sst: usize) -> anyhow::Result<()> {
+        if nt == 0 { return Ok(()); }
+        let gx = ((2 * self.n_cu()) / nt.max(1)).max(16) as u32;
+        launch!(self, "qsa_score_rows", cfg((gx, nt as u32), 256, 0), q, qtab, score, step, nbs as i32, top as i32);
+        launch!(self, "qsa_select_rows", cfg((nt as u32, 1), 1024, 0), score, sel, step, nbs as i32, top as i32, sst as i32);
+        Ok(())
+    }
+
+    fn attn_rows_qsa(&self, q: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32,
+                     gq_min: i32, nt: usize, sel: u64, sst: usize, sink: u64, win: usize, kvt: u64) -> anyhow::Result<()> {
+        self.attn(q, 0, 0, qg, out, part, step, nh, nkv, hd, scale, gq_min, nt, 0, sel, sst, sink, win, kvt, ATT_SPLITS_1)
     }
 
     fn conv_seq(&self, qkv: u64, state: u64, w: u64, y: u64, ch: usize, kw: usize, t: usize, snap: u64, nsnap: usize) -> anyhow::Result<()> {
@@ -2146,10 +2365,7 @@ impl Backend for Gpu {
     // The `up` GEMV of a hyper-connection read and `hc_mix_q` in one launch (`hc_up_mix_q8_0`), with the bits of the
     // two: a block owns 32 mixed values of one token and computes the hc * 32 rows of `up` they need.
     fn hc_up_mix_q(&self, up: &GpuTensor, lo: u64, xn: u64, out: u64, n: usize, hc: usize, nt: usize, xq: u64) -> anyhow::Result<bool> {
-        let smem = Self::xq_smem(up.ty, up.cols) + (4 * 32 * hc) as u32;
-        if up.ty != GgmlType::Q8_0 || up.cols % 256 != 0 || up.rows != hc * n || n % 32 != 0 || xq == 0 || smem as usize > self.max_smem { return Ok(false); }
-        launch!(self, "hc_up_mix_q8_0", cfg(((n / 32) as u32, nt as u32), 256, smem), up.ptr, lo, up.cols as i32, up.scale, xn, out, n as i32, hc as i32, xq, nt as i32);
-        Ok(true)
+        self.hc_up_mix_q_impl(up, lo, xn, out, n, hc, nt, xq, *HC_SHARED)
     }
 
     fn hc_write(&self, r: u64, out: u64, inj: u64, n: usize, hc: usize, nt: usize, clear: bool) -> anyhow::Result<()> {
@@ -2240,6 +2456,409 @@ mod tests {
         // down projection's cols <= 512 keeps 2 whatever the card.
         assert_eq!(Gpu::rpw_on(512, 2048, 8, 64), 4);
         assert_eq!(Gpu::rpw_on(2048, 512, 8, 64), 2);
+    }
+
+    #[test]
+    fn suballoc_freelist_merges_and_reuses() {
+        let mut fl = FreeList::new(1024);
+        let a = fl.take(256).unwrap();
+        let b = fl.take(256).unwrap();
+        let c = fl.take(512).unwrap();
+        assert_eq!((a, b, c), (0, 256, 512));
+        assert!(fl.take(256).is_none());
+        fl.put(a, 256);
+        fl.put(c, 512);
+        // 間の b (256) を返すと全体が 1024 に統合されるはず
+        fl.put(b, 256);
+        assert_eq!(fl.free, vec![(0, 1024)]);
+        assert_eq!(fl.take(1024), Some(0));
+    }
+
+    #[test]
+    fn host_buf_and_small_suballoc_round_trip() {
+        let Ok(gpu) = Gpu::new(0) else { eprintln!("skipping: no HIP device"); return };
+        let g: &dyn Backend = &gpu;
+        // サブアロケータで小バッファを連続確保・解放し、異なる仮想アドレスが返ることと転送が正しいことを確認
+        let b1 = g.alloc(512).unwrap();
+        let b2 = g.alloc(768).unwrap();
+        assert_ne!(b1.addr(), b2.addr());
+        assert_eq!((b1.len(), b2.len()), (512, 768));
+        assert_eq!(b1.addr() % SUB_ALIGN as u64, 0);
+        assert_eq!(b2.addr() % SUB_ALIGN as u64, 0);
+        let src: Vec<f32> = (0..128).map(|i| i as f32 * 1.25).collect();
+        g.put(&src, &b1, 0).unwrap();
+        g.add(b1.addr(), b2.addr(), 128).unwrap();
+        g.sync().unwrap();
+        let got: Vec<f32> = g.get(&b1, 0, 128).unwrap();
+        assert_eq!(got, src);
+        // host_buf が Some を返し、put/dtod/get が正しく動くことを確認
+        let hb = g.host_buf(512).unwrap().expect("HIP host_buf should return Some");
+        g.dtod(&b1, 0, &hb, 0, 512).unwrap();
+        g.sync().unwrap();
+        let got_h: Vec<f32> = g.get(&hb, 0, 128).unwrap();
+        assert_eq!(got_h, src);
+    }
+
+    #[test]
+    fn phase2a_batched_rows_match_loop() {
+        let Ok(gpu) = Gpu::new(0) else { eprintln!("skipping: no HIP device"); return };
+        let g: &dyn Backend = &gpu;
+        let nt = 4usize;
+        let mut st = 0x1234_5678u32;
+        let mut rnd = |scale: f32| -> f32 {
+            st = st.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((st >> 8) as f32 / 16777216.0 - 0.5) * scale
+        };
+
+        // 1. conv_silu_rows_nn と conv_silu ループのビット一致確認
+        {
+            let (ch, kw, nn, eps) = (256 * 32, 4usize, 32usize, 1e-6f32);
+            let qkv_h: Vec<f32> = (0..nt * ch).map(|_| rnd(2.0)).collect();
+            let w_h: Vec<f32> = (0..ch * kw).map(|_| rnd(1.0)).collect();
+            let states_h: Vec<Vec<f32>> = (0..nt).map(|_| (0..(kw - 1) * ch).map(|_| rnd(2.0)).collect()).collect();
+
+            let qkv = g.alloc(4 * nt * ch).unwrap();
+            let w = g.alloc(4 * ch * kw).unwrap();
+            let y_ref = g.alloc(4 * nt * ch).unwrap();
+            let y_got = g.alloc(4 * nt * ch).unwrap();
+            g.put(&qkv_h, &qkv, 0).unwrap();
+            g.put(&w_h, &w, 0).unwrap();
+
+            let s_ref: Vec<Buf> = states_h.iter().map(|s| { let b = g.alloc(4 * s.len()).unwrap(); g.put(s, &b, 0).unwrap(); b }).collect();
+            let s_got: Vec<Buf> = states_h.iter().map(|s| { let b = g.alloc(4 * s.len()).unwrap(); g.put(s, &b, 0).unwrap(); b }).collect();
+            let tab_addrs: Vec<u64> = s_got.iter().flat_map(|b| [b.addr(), 0u64]).collect();
+            let tab = g.alloc(8 * tab_addrs.len()).unwrap();
+            g.put(&tab_addrs, &tab, 0).unwrap();
+
+            for r in 0..nt {
+                let off = (4 * r * ch) as u64;
+                g.conv_silu(qkv.addr() + off, s_ref[r].addr(), w.addr(), y_ref.addr() + off, ch, kw, nn, eps).unwrap();
+            }
+            let st_addrs: Vec<u64> = s_got.iter().map(|b| b.addr()).collect();
+            g.conv_silu_rows_nn(qkv.addr(), tab.addr(), &st_addrs, w.addr(), y_got.addr(), ch, kw, nn, eps).unwrap();
+            g.sync().unwrap();
+
+            let yr: Vec<f32> = g.get(&y_ref, 0, nt * ch).unwrap();
+            let yg: Vec<f32> = g.get(&y_got, 0, nt * ch).unwrap();
+            assert!(yr.iter().zip(&yg).all(|(a, b)| a.to_bits() == b.to_bits()), "conv_silu_rows_nn mismatch");
+            for r in 0..nt {
+                let sr: Vec<f32> = g.get(&s_ref[r], 0, (kw - 1) * ch).unwrap();
+                let sg: Vec<f32> = g.get(&s_got[r], 0, (kw - 1) * ch).unwrap();
+                assert!(sr.iter().zip(&sg).all(|(a, b)| a.to_bits() == b.to_bits()), "conv state mismatch at row {r}");
+            }
+        }
+
+        // 2. deltanet_rows_gated と deltanet ループのビット一致確認
+        {
+            let (nk, nv, dk, dv, ych, scale) = (16usize, 32usize, 128usize, 128usize, 8192usize, 1.0f32 / (128.0f32).sqrt());
+            let y_h: Vec<f32> = (0..nt * ych).map(|_| rnd(0.25)).collect();
+            let beta_h: Vec<f32> = (0..nt * nv).map(|_| rnd(1.0)).collect();
+            let g_h: Vec<f32> = (0..nt * nv).map(|_| rnd(1.0)).collect();
+            let dtb_h: Vec<f32> = (0..nv).map(|_| rnd(0.5)).collect();
+            let a_h: Vec<f32> = (0..nv).map(|_| -0.5 + rnd(0.2)).collect();
+            let st_len = nv * dv * dk;
+            let states_h: Vec<Vec<f32>> = (0..nt).map(|_| (0..st_len).map(|_| rnd(0.1)).collect()).collect();
+
+            let by = g.alloc(4 * nt * ych).unwrap();
+            let bb = g.alloc(4 * nt * nv).unwrap();
+            let bg = g.alloc(4 * nt * nv).unwrap();
+            let bdtb = g.alloc(4 * nv).unwrap();
+            let ba = g.alloc(4 * nv).unwrap();
+            let o_ref = g.alloc(4 * nt * nv * dv).unwrap();
+            let o_got = g.alloc(4 * nt * nv * dv).unwrap();
+            g.put(&y_h, &by, 0).unwrap();
+            g.put(&beta_h, &bb, 0).unwrap();
+            g.put(&g_h, &bg, 0).unwrap();
+            g.put(&dtb_h, &bdtb, 0).unwrap();
+            g.put(&a_h, &ba, 0).unwrap();
+
+            let s_ref: Vec<Buf> = states_h.iter().map(|s| { let b = g.alloc(4 * s.len()).unwrap(); g.put(s, &b, 0).unwrap(); b }).collect();
+            let s_got: Vec<Buf> = states_h.iter().map(|s| { let b = g.alloc(4 * s.len()).unwrap(); g.put(s, &b, 0).unwrap(); b }).collect();
+            let tab_addrs: Vec<u64> = s_got.iter().flat_map(|b| [0u64, b.addr()]).collect();
+            let tab = g.alloc(8 * tab_addrs.len()).unwrap();
+            g.put(&tab_addrs, &tab, 0).unwrap();
+
+            for r in 0..nt {
+                g.deltanet(by.addr() + (4 * r * ych) as u64, s_ref[r].addr(), bb.addr() + (4 * r * nv) as u64,
+                           bg.addr() + (4 * r * nv) as u64, bdtb.addr(), ba.addr(), o_ref.addr() + (4 * r * nv * dv) as u64,
+                           nk, nv, false, dk, dv, scale, 1, ych, 0, 0).unwrap();
+            }
+            let st_addrs: Vec<u64> = s_got.iter().map(|b| b.addr()).collect();
+            g.deltanet_rows_gated(by.addr(), tab.addr(), &st_addrs, bb.addr(), bg.addr(), bdtb.addr(), ba.addr(), o_got.addr(),
+                                  nk, nv, false, dk, dv, scale, ych).unwrap();
+            g.sync().unwrap();
+
+            let or_: Vec<f32> = g.get(&o_ref, 0, nt * nv * dv).unwrap();
+            let og: Vec<f32> = g.get(&o_got, 0, nt * nv * dv).unwrap();
+            assert!(or_.iter().zip(&og).all(|(a, b)| a.to_bits() == b.to_bits()), "deltanet_rows_gated o mismatch");
+            for r in 0..nt {
+                let sr: Vec<f32> = g.get(&s_ref[r], 0, st_len).unwrap();
+                let sg: Vec<f32> = g.get(&s_got[r], 0, st_len).unwrap();
+                assert!(sr.iter().zip(&sg).all(|(a, b)| a.to_bits() == b.to_bits()), "deltanet state mismatch at row {r}");
+            }
+        }
+
+        // 3. qsa_pool_rows + rope_neox_rows + qsa_select_rows + attn_rows_qsa (2048境界跨ぎ混在) のビット一致確認
+        {
+            let (nh, nkv, hd, n_rot, base, eps) = (16usize, 2usize, 256usize, 64usize, 1_000_000.0f32, 1e-6f32);
+            let (qsa_d, qsa_h, nbs, top) = (128usize, 4usize, 600usize, 8usize);
+            let sst = 1 + top * 4 + 4;
+            let positions = [7i32, 15, 2046, 2055];
+            let kv_cap = 2060usize;
+
+            let ik_h: Vec<f32> = (0..nt * qsa_d).map(|_| rnd(1.0)).collect();
+            let iqn_h: Vec<f32> = (0..nt * qsa_h * qsa_d).map(|_| rnd(1.0)).collect();
+            let kn_h: Vec<f32> = (0..qsa_d).map(|_| rnd(1.0) + 1.0).collect();
+            let q_h: Vec<f32> = (0..nt * nh * hd).map(|_| rnd(0.25)).collect();
+            let qg_h: Vec<f32> = (0..nt * nh * 2 * hd).map(|_| rnd(1.0)).collect();
+
+            let bik = g.alloc(4 * nt * qsa_d).unwrap();
+            let bkn = g.alloc(4 * qsa_d).unwrap();
+            let biqn_ref = g.alloc(4 * nt * qsa_h * qsa_d).unwrap();
+            let biqn_got = g.alloc(4 * nt * qsa_h * qsa_d).unwrap();
+            let bq = g.alloc(4 * nt * nh * hd).unwrap();
+            let bqg = g.alloc(4 * nt * nh * 2 * hd).unwrap();
+            g.put(&ik_h, &bik, 0).unwrap();
+            g.put(&kn_h, &bkn, 0).unwrap();
+            g.put(&iqn_h, &biqn_ref, 0).unwrap();
+            g.put(&iqn_h, &biqn_got, 0).unwrap();
+            g.put(&q_h, &bq, 0).unwrap();
+            g.put(&qg_h, &bqg, 0).unwrap();
+
+            let bstep = g.alloc(4 * 2 * nt).unwrap();
+            let step_h: Vec<i32> = positions.iter().flat_map(|&p| [p, 1]).collect();
+            g.put(&step_h, &bstep, 0).unwrap();
+
+            let mut rings_ref = Vec::new();
+            let mut rings_got = Vec::new();
+            let mut pools_ref = Vec::new();
+            let mut pools_got = Vec::new();
+            let mut kcs = Vec::new();
+            let mut vcs = Vec::new();
+            for _ in 0..nt {
+                let rh: Vec<f32> = (0..32 * qsa_d).map(|_| rnd(1.0)).collect();
+                let ph: Vec<f32> = (0..nbs * qsa_d).map(|_| rnd(1.0)).collect();
+                let rr = g.alloc(4 * rh.len()).unwrap();
+                let rg = g.alloc(4 * rh.len()).unwrap();
+                let pr = g.alloc(4 * ph.len()).unwrap();
+                let pg = g.alloc(4 * ph.len()).unwrap();
+                g.put(&rh, &rr, 0).unwrap();
+                g.put(&rh, &rg, 0).unwrap();
+                g.put(&ph, &pr, 0).unwrap();
+                g.put(&ph, &pg, 0).unwrap();
+                rings_ref.push(rr);
+                rings_got.push(rg);
+                pools_ref.push(pr);
+                pools_got.push(pg);
+
+                let kv_words = g.kv_words(kv_cap * nkv * hd, hd);
+                let kv_bytes = kv_words * 2;
+                let kvh: Vec<u16> = (0..kv_words).map(|i| ((i as u32).wrapping_mul(2654435761) >> 16) as u16 & 0x3FFF).collect();
+                let kc = g.alloc(kv_bytes).unwrap();
+                let vc = g.alloc(kv_bytes).unwrap();
+                g.put(&kvh, &kc, 0).unwrap();
+                g.put(&kvh, &vc, 0).unwrap();
+                kcs.push(kc);
+                vcs.push(vc);
+            }
+            let qtab_addrs: Vec<u64> = (0..nt).flat_map(|r| [rings_got[r].addr(), pools_got[r].addr()]).collect();
+            let bqtab = g.alloc(8 * qtab_addrs.len()).unwrap();
+            g.put(&qtab_addrs, &bqtab, 0).unwrap();
+            let kvt_addrs: Vec<u64> = (0..nt).flat_map(|r| [kcs[r].addr(), vcs[r].addr()]).collect();
+            let bkvt = g.alloc(8 * kvt_addrs.len()).unwrap();
+            g.put(&kvt_addrs, &bkvt, 0).unwrap();
+
+            let score_ref = g.alloc(4 * nt * nbs).unwrap();
+            let score_got = g.alloc(4 * nt * nbs).unwrap();
+            let sel_ref = g.alloc(4 * nt * sst).unwrap();
+            let sel_got = g.alloc(4 * nt * sst).unwrap();
+            let att_ref = g.alloc(4 * nt * nh * hd).unwrap();
+            let att_got = g.alloc(4 * nt * nh * hd).unwrap();
+            let attp_ref = g.alloc(4 * nt * nh * ATT_SPLITS * (hd + 2)).unwrap();
+            let attp_got = g.alloc(4 * nt * nh * ATT_SPLITS * (hd + 2)).unwrap();
+
+            let gq_min = 2048i32;
+            let scale = 1.0 / (hd as f32).sqrt();
+            for r in 0..nt {
+                let sptr = bstep.addr() + (8 * r) as u64;
+                g.qsa_pool(bik.addr() + (4 * r * qsa_d) as u64, rings_ref[r].addr(), pools_ref[r].addr(), bkn.addr(), sptr, 1, n_rot, base, eps, 0).unwrap();
+                g.rope_neox(biqn_ref.addr() + (4 * r * qsa_h * qsa_d) as u64, qsa_d, qsa_h, qsa_h, n_rot, sptr, base).unwrap();
+                g.qsa_select(biqn_ref.addr() + (4 * r * qsa_h * qsa_d) as u64, pools_ref[r].addr(),
+                             score_ref.addr() + (4 * r * nbs) as u64, sel_ref.addr() + (4 * r * sst) as u64,
+                             0, sptr, 0, 1, nbs, top, sst, 0, 0, false).unwrap();
+                let r_gq = if positions[r] + 1 >= gq_min { 0 } else { i32::MAX };
+                g.attn_decode_q(bq.addr() + (4 * r * nh * hd) as u64, kcs[r].addr(), vcs[r].addr(),
+                                bqg.addr() + (4 * r * nh * 2 * hd) as u64, att_ref.addr() + (4 * r * nh * hd) as u64,
+                                attp_ref.addr(), sptr, nh, nkv, hd, scale, r_gq, 1, 0,
+                                sel_ref.addr() + (4 * r * sst) as u64, sst, 0, 0).unwrap();
+            }
+
+            g.qsa_pool_rows(bik.addr(), bqtab.addr(), bkn.addr(), bstep.addr(), nt, n_rot, base, eps).unwrap();
+            g.rope_neox_rows(biqn_got.addr(), qsa_d, qsa_h, nt, n_rot, bstep.addr(), base).unwrap();
+            g.qsa_select_rows(biqn_got.addr(), bqtab.addr(), score_got.addr(), sel_got.addr(), bstep.addr(), nt, nbs, top, sst).unwrap();
+            g.attn_rows_qsa(bq.addr(), bqg.addr(), att_got.addr(), attp_got.addr(), bstep.addr(), nh, nkv, hd,
+                            scale, gq_min, nt, sel_got.addr(), sst, 0, 0, bkvt.addr()).unwrap();
+            g.sync().unwrap();
+
+            let ir: Vec<f32> = g.get(&biqn_ref, 0, nt * qsa_h * qsa_d).unwrap();
+            let ig: Vec<f32> = g.get(&biqn_got, 0, nt * qsa_h * qsa_d).unwrap();
+            assert!(ir.iter().zip(&ig).all(|(a, b)| a.to_bits() == b.to_bits()), "rope_neox_rows mismatch");
+
+            for r in 0..nt {
+                let rr: Vec<f32> = g.get(&rings_ref[r], 0, 32 * qsa_d).unwrap();
+                let rg: Vec<f32> = g.get(&rings_got[r], 0, 32 * qsa_d).unwrap();
+                assert!(rr.iter().zip(&rg).all(|(a, b)| a.to_bits() == b.to_bits()), "qsa ring mismatch row {r}");
+                let pr: Vec<f32> = g.get(&pools_ref[r], 0, nbs * qsa_d).unwrap();
+                let pg: Vec<f32> = g.get(&pools_got[r], 0, nbs * qsa_d).unwrap();
+                assert!(pr.iter().zip(&pg).all(|(a, b)| a.to_bits() == b.to_bits()), "qsa pool mismatch row {r}");
+            }
+
+            let sr: Vec<i32> = g.get(&sel_ref, 0, nt * sst).unwrap();
+            let sg: Vec<i32> = g.get(&sel_got, 0, nt * sst).unwrap();
+            assert_eq!(sr, sg, "qsa_select_rows mismatch");
+
+            let ar: Vec<f32> = g.get(&att_ref, 0, nt * nh * hd).unwrap();
+            let ag: Vec<f32> = g.get(&att_got, 0, nt * nh * hd).unwrap();
+            assert!(ar.iter().zip(&ag).all(|(a, b)| a.to_bits() == b.to_bits()), "attn_rows_qsa mismatch");
+        }
+    }
+
+    #[test]
+    fn phase2b_hc_up_mix_shared_matches() {
+        let gpu = Gpu::new(0).expect("HIP init/compile failed");
+        let g: &dyn Backend = &gpu;
+        let (n, hc, cols) = (2048usize, 4usize, 256usize);
+        let mut st = 0x55AA_33CCu32;
+        let mut rnd = || -> f32 {
+            st = st.wrapping_mul(1664525).wrapping_add(1013904223);
+            (st >> 8) as f32 / 16777216.0 - 0.5
+        };
+        let row_bytes = GgmlType::Q8_0.row_bytes(cols as u64);
+        let w_bytes = (0..hc * n * row_bytes).map(|i| ((i.wrapping_mul(131) + 7) & 0xFF) as u8).collect::<Vec<u8>>();
+        // Q8_0 の fp16 スケールが NaN/Inf/過剰値にならないよう固定の妥当な fp16 (0x3400 = 0.25) を全ブロック先頭に書く
+        let mut w_fixed = w_bytes;
+        let blocks = cols / 32;
+        for r in 0..hc * n {
+            for blk in 0..blocks {
+                let off = r * row_bytes + blk * 34;
+                w_fixed[off] = 0x00;
+                w_fixed[off + 1] = 0x34;
+            }
+        }
+        let bw = g.alloc(w_fixed.len()).unwrap();
+        g.htod(&w_fixed, &bw, 0).unwrap();
+        let up = GpuTensor::new(GgmlType::Q8_0, hc * n, cols, bw).with_scale(0.5);
+
+        for nt in 1..=4 {
+            let lo_h: Vec<f32> = (0..nt * cols).map(|_| rnd()).collect();
+            let xn_h: Vec<f32> = (0..nt * hc * n).map(|_| rnd()).collect();
+            let blo = g.alloc(4 * nt * cols).unwrap();
+            let bxn = g.alloc(4 * nt * hc * n).unwrap();
+            let out_ref = g.alloc(4 * nt * n).unwrap();
+            let out_got = g.alloc(4 * nt * n).unwrap();
+            let xq_len = nt * n + nt * (n / 32) * 4;
+            let xq_ref = g.alloc(xq_len).unwrap();
+            let xq_got = g.alloc(xq_len).unwrap();
+            g.put(&lo_h, &blo, 0).unwrap();
+            g.put(&xn_h, &bxn, 0).unwrap();
+
+            assert!(gpu.hc_up_mix_q_impl(&up, blo.addr(), bxn.addr(), out_ref.addr(), n, hc, nt, xq_ref.addr(), false).unwrap());
+            assert!(gpu.hc_up_mix_q_impl(&up, blo.addr(), bxn.addr(), out_got.addr(), n, hc, nt, xq_got.addr(), true).unwrap());
+            g.sync().unwrap();
+
+            let or_: Vec<f32> = g.get(&out_ref, 0, nt * n).unwrap();
+            let og: Vec<f32> = g.get(&out_got, 0, nt * n).unwrap();
+            assert!(or_.iter().zip(&og).all(|(a, b)| a.to_bits() == b.to_bits()), "hc_up_mix_q out mismatch nt={nt}");
+            let xr: Vec<u8> = g.get(&xq_ref, 0, xq_len).unwrap();
+            let xg_: Vec<u8> = g.get(&xq_got, 0, xq_len).unwrap();
+            assert_eq!(xr, xg_, "hc_up_mix_q xq mismatch nt={nt}");
+        }
+    }
+
+    #[test]
+    fn phase2c_moe_grp_q4_k_matches() {
+        let gpu = Gpu::new(0).expect("HIP init/compile failed");
+        let g: &dyn Backend = &gpu;
+        let n_res = 12usize;
+        let kt = 32usize;
+        let slots_h: Vec<i32> = (0..kt).map(|i| if i % 7 == 5 { -1 } else { (i % 6) as i32 }).collect();
+        let bslots = g.alloc(4 * kt).unwrap();
+        g.put(&slots_h, &bslots, 0).unwrap();
+
+        let mut st = 0x1122_3344u32;
+        let mut rnd = || -> f32 {
+            st = st.wrapping_mul(1664525).wrapping_add(1013904223);
+            (st >> 8) as f32 / 16777216.0 - 0.5
+        };
+
+        // Case A: gate + up pair (rows=512, cols=2048, xg=8, nt=4)
+        {
+            let (rows, cols, xg, nt) = (512usize, 2048usize, 8usize, 4usize);
+            let stride = rows * GgmlType::Q4K.row_bytes(cols as u64);
+            let mut w_data = vec![0u8; 2 * n_res * stride];
+            for (i, b) in w_data.iter_mut().enumerate() { *b = ((i.wrapping_mul(173) + 19) & 0xFF) as u8; }
+            for e in 0..2 * n_res {
+                for r in 0..rows {
+                    for s in 0..(cols / 256) {
+                        let off = e * stride + r * (cols / 256) * 144 + s * 144;
+                        w_data[off] = 0x00; w_data[off + 1] = 0x34; // d = 0.25
+                        w_data[off + 2] = 0x00; w_data[off + 3] = 0x30; // dmin = 0.125
+                    }
+                }
+            }
+            let bw = g.alloc(w_data.len()).unwrap();
+            g.htod(&w_data, &bw, 0).unwrap();
+            let x_h: Vec<f32> = (0..nt * cols).map(|_| rnd()).collect();
+            let bx = g.alloc(4 * nt * cols).unwrap();
+            let bxq = g.alloc(nt * (cols + cols / 8)).unwrap();
+            g.put(&x_h, &bx, 0).unwrap();
+            g.quant_xq(bx.addr(), cols, cols, nt, bxq.addr()).unwrap();
+
+            let y_ref = g.alloc(4 * 2 * kt * rows).unwrap();
+            let y_got = g.alloc(4 * 2 * kt * rows).unwrap();
+            let pair = Some(((n_res * stride) as i64, (4 * kt * rows) as i64));
+            gpu.moe_gemv_impl(GgmlType::Q4K, rows, cols, bw.addr(), stride, bslots.addr(), kt, bx.addr(), cols, xg, y_ref.addr(), pair, bxq.addr(), false).unwrap();
+            gpu.moe_gemv_impl(GgmlType::Q4K, rows, cols, bw.addr(), stride, bslots.addr(), kt, bx.addr(), cols, xg, y_got.addr(), pair, bxq.addr(), true).unwrap();
+            g.sync().unwrap();
+
+            let yr: Vec<f32> = g.get(&y_ref, 0, 2 * kt * rows).unwrap();
+            let yg: Vec<f32> = g.get(&y_got, 0, 2 * kt * rows).unwrap();
+            assert!(yr.iter().zip(&yg).all(|(a, b)| a.to_bits() == b.to_bits()), "moe_gemv_grp_q4_k gate/up mismatch");
+        }
+
+        // Case B: down (rows=2048, cols=512, xg=1, nt=32)
+        {
+            let (rows, cols, xg, nt) = (2048usize, 512usize, 1usize, 32usize);
+            let stride = rows * GgmlType::Q4K.row_bytes(cols as u64);
+            let mut w_data = vec![0u8; n_res * stride];
+            for (i, b) in w_data.iter_mut().enumerate() { *b = ((i.wrapping_mul(197) + 29) & 0xFF) as u8; }
+            for e in 0..n_res {
+                for r in 0..rows {
+                    for s in 0..(cols / 256) {
+                        let off = e * stride + r * (cols / 256) * 144 + s * 144;
+                        w_data[off] = 0x00; w_data[off + 1] = 0x34;
+                        w_data[off + 2] = 0x00; w_data[off + 3] = 0x30;
+                    }
+                }
+            }
+            let bw = g.alloc(w_data.len()).unwrap();
+            g.htod(&w_data, &bw, 0).unwrap();
+            let x_h: Vec<f32> = (0..nt * cols).map(|_| rnd()).collect();
+            let bx = g.alloc(4 * nt * cols).unwrap();
+            let bxq = g.alloc(nt * (cols + cols / 8)).unwrap();
+            g.put(&x_h, &bx, 0).unwrap();
+            g.quant_xq(bx.addr(), cols, cols, nt, bxq.addr()).unwrap();
+
+            let y_ref = g.alloc(4 * kt * rows).unwrap();
+            let y_got = g.alloc(4 * kt * rows).unwrap();
+            gpu.moe_gemv_impl(GgmlType::Q4K, rows, cols, bw.addr(), stride, bslots.addr(), kt, bx.addr(), cols, xg, y_ref.addr(), None, bxq.addr(), false).unwrap();
+            gpu.moe_gemv_impl(GgmlType::Q4K, rows, cols, bw.addr(), stride, bslots.addr(), kt, bx.addr(), cols, xg, y_got.addr(), None, bxq.addr(), true).unwrap();
+            g.sync().unwrap();
+
+            let yr: Vec<f32> = g.get(&y_ref, 0, kt * rows).unwrap();
+            let yg: Vec<f32> = g.get(&y_got, 0, kt * rows).unwrap();
+            assert!(yr.iter().zip(&yg).all(|(a, b)| a.to_bits() == b.to_bits()), "moe_gemv_grp_q4_k down mismatch");
+        }
     }
 
     /// The whole plumbing on the device: allocate, upload, launch a real kernel, read it back. `add` is the

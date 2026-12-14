@@ -640,6 +640,42 @@ pub trait Backend: Send {
     /// `interleave`: value head h reads key head h / (nv / nk), else h % nk.
     /// `dt_bias` not 0: beta and g are raw, and the kernel applies `ssm_gates` (with `dt_bias` and `a`) as it reads them.
     fn deltanet(&self, y: u64, s: u64, beta: u64, g: u64, dt_bias: u64, a: u64, o: u64, nk: usize, nv: usize, interleave: bool, dk: usize, dv: usize, scale: f32, t: usize, ych: usize, snap: u64, nsnap: usize) -> anyhow::Result<()>;
+    /// `conv_silu` (`nn` 付き) of rows r = 0..states.len(), `ch` floats apart in qkv and y, each with its conv state
+    /// states[r]; `tab` holds states[r] at `tab[2r]`.
+    fn conv_silu_rows_nn(&self, qkv: u64, tab: u64, states: &[u64], w: u64, y: u64, ch: usize, kw: usize, nn: usize, eps: f32) -> anyhow::Result<()> {
+        let _ = tab;
+        for (r, &s) in states.iter().enumerate() {
+            let o = (4 * r * ch) as u64;
+            self.conv_silu(qkv + o, s, w, y + o, ch, kw, nn, eps)?;
+        }
+        Ok(())
+    }
+    /// `deltanet` of one token a row with raw `beta`/`g` (`ssm_gates` 融合), row r at token r's place in y, beta, g and o,
+    /// with its state states[r]; `tab` holds states[r] at `tab[2r + 1]`.
+    #[allow(clippy::too_many_arguments)]
+    fn deltanet_rows_gated(&self, y: u64, tab: u64, states: &[u64], beta: u64, g: u64, dt_bias: u64, a: u64, o: u64, nk: usize, nv: usize, interleave: bool, dk: usize, dv: usize, scale: f32, ych: usize) -> anyhow::Result<()> {
+        let _ = tab;
+        for (r, &s) in states.iter().enumerate() {
+            self.deltanet(y + (4 * r * ych) as u64, s, beta + (4 * r * nv) as u64, g + (4 * r * nv) as u64, dt_bias, a, o + (4 * r * nv * dv) as u64,
+                          nk, nv, interleave, dk, dv, scale, 1, ych, 0, 0)?;
+        }
+        Ok(())
+    }
+    /// Whether QSA / NEOX RoPE / per-row QSA decode attention batching (`qsa_pool_rows`, `rope_neox_rows`, `qsa_select_rows`, `attn_rows_qsa`) is implemented.
+    fn qsa_rows(&self) -> bool { false }
+    fn qsa_pool_rows(&self, _ik: u64, _qtab: u64, _w: u64, _step: u64, _nt: usize, _n_rot: usize, _base: f32, _eps: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: qsa_pool_rows not implemented", self.name())
+    }
+    fn rope_neox_rows(&self, _x: u64, _stride: usize, _per: usize, _nt: usize, _n_rot: usize, _step: u64, _base: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: rope_neox_rows not implemented", self.name())
+    }
+    fn qsa_select_rows(&self, _q: u64, _qtab: u64, _score: u64, _sel: u64, _step: u64, _nt: usize, _nbs: usize, _top: usize, _sst: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: qsa_select_rows not implemented", self.name())
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn attn_rows_qsa(&self, _q: u64, _qg: u64, _out: u64, _part: u64, _step: u64, _nh: usize, _nkv: usize, _hd: usize, _scale: f32, _gq_min: i32, _nt: usize, _sel: u64, _sst: usize, _sink: u64, _win: usize, _kvt: u64) -> anyhow::Result<()> {
+        anyhow::bail!("{}: attn_rows_qsa not implemented", self.name())
+    }
     /// `conv_silu` (no norm) of rows r = 0..states.len(), `ch` floats apart in qkv and y, each with its conv state
     /// states[r]; `tab` is a device table that holds states[r] at tab[2r], for a backend that does all rows in one launch.
     fn conv_silu_rows(&self, qkv: u64, tab: u64, states: &[u64], w: u64, y: u64, ch: usize, kw: usize, eps: f32) -> anyhow::Result<()> {
