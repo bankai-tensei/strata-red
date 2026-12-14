@@ -1284,14 +1284,14 @@ pub enum ThinkClose {
     /// `</think>\n\n` (after a newline when the thinking does not end on one), right at the budget: the model answers.
     #[default]
     Close,
-    /// [`THINK_WRAP_UP`], as the Python strata server's `reasoning_budget_tokens` does: a closing sentence that stays
+    /// [`THINK_WRAP_UP`], as other servers' `reasoning_budget_tokens` do: a closing sentence that stays
     /// in the reasoning, `</think>`, and the model answers. It waits for a clean point (a whole character, no
     /// half-written `</think>`), and when the reply has no room left after it to answer, the reply ends at the budget
     /// instead ("length").
     WrapUp,
 }
 
-/// The text [`ThinkClose::WrapUp`] injects, byte for byte the Python strata server's `REASONING_WRAP_UP`.
+/// The text [`ThinkClose::WrapUp`] injects, byte for byte the sentence other servers' thinking budgets insert.
 pub const THINK_WRAP_UP: &str = "\n\nI have thought about this long enough; time to give my answer.\n</think>\n\n";
 /// The sentence of [`THINK_WRAP_UP`] (what stays in the reasoning), for a model whose thinking ends some other way (Inkling 2).
 pub const THINK_WRAP_UP_SENTENCE: &str = "\n\nI have thought about this long enough; time to give my answer.";
@@ -1315,7 +1315,7 @@ impl std::str::FromStr for ThinkClose {
 }
 
 /// The thinking budget with room left for the answer (`--thinking-answer-room`, a request's `thinking_answer_room`),
-/// as the Python strata server does by default for a reply of at most `n` tokens: without a budget (0) and with `n`
+/// as other servers do by default for a reply of at most `n` tokens: without a budget (0) and with `n`
 /// of at least 1024, the thinking gets `n` less the answer's reserve; a budget that would leave less than the reserve
 /// is cut down to `n` less it. The reserve: a quarter of `n`, at least 512, at most half of `n`.
 pub fn answer_room_budget(budget: usize, n: usize) -> usize {

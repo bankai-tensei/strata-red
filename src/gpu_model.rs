@@ -2411,6 +2411,7 @@ impl<'a> GpuModel<'a> {
     /// the logits if asked (else empty: greedy rows copy back only the token). Each forward is graphed by its slots
     /// and attention regimes, so keep the rows in slot order.
     pub fn step_rows(&mut self, rows: &[(usize, u32, bool)]) -> anyhow::Result<Vec<(u32, Vec<f32>)>> {
+        let prof = step_prof::on().then(|| (std::time::Instant::now(), self.worker.as_ref().map_or(Duration::ZERO, |w| w.busy()), self.misses, self.hits));
         let (nt, nvoc) = (rows.len(), self.m.cfg.n_vocab);
         ensure!((1..=step_rows_max()).contains(&nt) && self.mtp.is_none(), "step_rows: {nt} rows");
         ensure!(rows.iter().all(|r| !self.windowed(r.0)), "step_rows: a slot with a sliding K/V window");
@@ -2427,6 +2428,8 @@ impl<'a> GpuModel<'a> {
             }).collect();
             self.gpu.put(&pe, &self.bufs["emb"], 0)?;
         }
+        if std::env::var_os("STRATA_HIP_TRACE").is_some() { eprintln!("=== step_rows begin nt={nt}"); }
+        let t_pass = std::time::Instant::now();
         let res = self.rows_pass(rows, &pos).and_then(|_| {
             let t = self.tail();
             let g = &t.gpu;
@@ -2439,6 +2442,7 @@ impl<'a> GpuModel<'a> {
             rows.iter().zip(am).enumerate()
                 .map(|(r, (&(.., want), t_))| Ok((t_ as u32, if want { g.get::<f32>(&t.logits, r * nvoc, nvoc)? } else { vec![] }))).collect()
         });
+        let t_after = std::time::Instant::now();
         let every = self.adapt_every;
         let swaps = self.adapt_swaps;
         let reset = self.keep_decode_set;
@@ -2455,6 +2459,11 @@ impl<'a> GpuModel<'a> {
             }
             p = q.next.as_deref_mut();
         }
+        if std::env::var_os("STRATA_HIP_TRACE").is_some() { eprintln!("=== step_rows end nt={nt}"); }
+        if let Some((t0, busy0, m0, h0)) = prof {
+            let busy = self.worker.as_ref().map_or(Duration::ZERO, |w| w.busy()).saturating_sub(busy0);
+            step_prof::add(nt, t0, t_pass, t_after, busy, self.misses - m0, self.hits - h0);
+        }
         res
     }
 
@@ -2462,7 +2471,7 @@ impl<'a> GpuModel<'a> {
     fn rows_batched(&self) -> bool {
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let off = *OFF.get_or_init(|| std::env::var("STRATA_ROWS_BATCH").is_ok_and(|v| v == "0"));
-        !off && self.gpu.kv_rows() && self.gpu.qsa_rows() && self.ple_ring.is_none() && self.rope_offset == 0
+        !off && self.gpu.kv_rows() && self.gpu.qsa_rows() && self.rope_offset == 0
     }
 
     /// The forward of `step_rows` (input in `x`) through this part and the parts after it, as `pass`. Each forward
@@ -2509,7 +2518,14 @@ impl<'a> GpuModel<'a> {
                 self.row_tab_slots.extend(self.rows.iter().map(|&(sl, _)| sl));
             }
             // スロット ID や gq レジームに依存せず nt (1..=4) のみにキーを固定し、グラフ再キャプチャと上限枯渇を防ぐ
-            (1u64 << 63) | (nt as u64)
+            // PLE: `ple` still convolves each row over its own slot's ring, an address the graph holds, so there the
+            // key is the slots in row order rather than the row count alone.
+            if self.ple_ring.is_some() {
+                (1u64 << 63) | (1u64 << 62) | ((nt as u64) << 40)
+                    | self.rows.iter().enumerate().fold(0u64, |k, (r, &(sl, _))| k | ((sl as u64 & 0xff) << (8 * r)))
+            } else {
+                (1u64 << 63) | (nt as u64)
+            }
         } else {
             let id: Vec<_> = self.rows.iter().map(|&(sl, p)| (sl, gq_min(p, 1) == 0)).collect();
             let n = self.row_keys.len() as u64;
@@ -6224,4 +6240,42 @@ mod tests {
 /// memory the GPU reads over PCIe), freeing VRAM for a longer context. `all` = every layer.
 fn kv_alloc(gpu: &dyn Backend, il: usize, bytes: usize) -> anyhow::Result<Buf> {
     if crate::host_attn::on_host(il) { gpu.alloc_host(bytes) } else { gpu.alloc(bytes) }
+}
+
+/// `STRATA_STEP_PROF=1`: where the wall time of each `step_rows` goes, by the number of rows, printed every 512 steps.
+/// prep = embeddings and KV growth before the forward; pass = the forward through argmax and the logits read back
+/// (the GPU's work, including any wait on the CPU expert worker); after = routing tally, profile and cache adapt;
+/// cpu = the expert worker's busy time inside the step (it overlaps the pass).
+mod step_prof {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    #[derive(Default, Clone, Copy)]
+    struct Acc { n: u64, prep: f64, pass: f64, after: f64, cpu: f64, misses: u64, hits: u64 }
+    const Z: Acc = Acc { n: 0, prep: 0.0, pass: 0.0, after: 0.0, cpu: 0.0, misses: 0, hits: 0 };
+    static ACC: Mutex<[Acc; 9]> = Mutex::new([Z; 9]);
+    pub fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("STRATA_STEP_PROF").is_some())
+    }
+    pub fn add(nt: usize, t0: Instant, t_pass: Instant, t_after: Instant, cpu: Duration, misses: usize, hits: usize) {
+        let end = Instant::now();
+        let mut a = ACC.lock().unwrap();
+        let e = &mut a[nt.min(8)];
+        e.n += 1;
+        e.prep += (t_pass - t0).as_secs_f64();
+        e.pass += (t_after - t_pass).as_secs_f64();
+        e.after += (end - t_after).as_secs_f64();
+        e.cpu += cpu.as_secs_f64();
+        e.misses += misses as u64;
+        e.hits += hits as u64;
+        if a.iter().map(|x| x.n).sum::<u64>() % 512 == 0 {
+            for (r, x) in a.iter().enumerate().filter(|(_, x)| x.n > 0) {
+                let n = x.n as f64;
+                crate::say!("step prof rows={r}: {} steps, ms/step prep {:.2} pass {:.2} after {:.2} | cpu worker busy {:.2} | misses/step {:.1} of {:.1}",
+                    x.n, 1e3 * x.prep / n, 1e3 * x.pass / n, 1e3 * x.after / n, 1e3 * x.cpu / n,
+                    x.misses as f64 / n, (x.misses + x.hits) as f64 / n);
+            }
+            *a = [Z; 9];
+        }
+    }
 }

@@ -304,8 +304,8 @@ the tokens of the reply, and not inside a tool call.
 template reads one. Qwen4 takes `xhigh`, `high` and `low`.
 
 When the budget runs out, `--thinking-close close` inserts `</think>` and two newlines at once (a newline first when
-the thinking does not end on one). `--thinking-close wrap-up` inserts what the Python strata server's
-`reasoning_budget_tokens` does:
+the thinking does not end on one). `--thinking-close wrap-up` inserts the sentence other servers'
+`reasoning_budget_tokens` insert:
 
 ```
 \n\nI have thought about this long enough; time to give my answer.\n</think>\n\n
@@ -317,7 +317,7 @@ and in `max_tokens`. When the reply has no room left after it for one more token
 ends at the budget (`finish_reason: "length"`). Inkling 2 closes its thinking block and opens a text block in both
 modes; with `wrap-up` the sentence comes first, unless less than 8 tokens or half of the room left would remain.
 
-`--thinking-answer-room` follows the Python strata server's default. The reserve is a quarter of the reply's limit
+`--thinking-answer-room` follows those servers' default. The reserve is a quarter of the reply's limit
 (`max_tokens`, else the rest of the context), at least 512 tokens and at most half. Without a budget, a reply limit
 of 1024 tokens or more gets the limit less the reserve as its budget. A budget that leaves less than the reserve is
 cut down to the limit less the reserve.

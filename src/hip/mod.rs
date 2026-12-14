@@ -32,6 +32,20 @@ static TRACE: LazyLock<bool> = LazyLock::new(|| std::env::var_os("STRATA_HIP_TRA
 static KPROF: LazyLock<bool> = LazyLock::new(|| std::env::var_os("STRATA_KPROF").is_some());
 static KPROF_T: Mutex<std::collections::BTreeMap<String, (f64, u64)>> = Mutex::new(std::collections::BTreeMap::new());
 
+static KBENCH: LazyLock<bool> = LazyLock::new(|| std::env::var_os("STRATA_KBENCH").is_some());
+static KBENCH_T: Mutex<std::collections::BTreeMap<String, (f64, u64, u64)>> = Mutex::new(std::collections::BTreeMap::new());
+thread_local! { static KBENCH_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+fn kbench_bytes(b: u64) { if *KBENCH { KBENCH_BYTES.with(|c| c.set(b)); } }
+
+fn kbench_dump() {
+    let t = KBENCH_T.lock().unwrap();
+    eprintln!("kbench: {:<52} {:>9} {:>11} {:>8} {:>6}", "kernel grid block", "us/launch", "weight MB", "GB/s", "seen");
+    for (n, (us, bytes, seen)) in t.iter() {
+        let gbs = if *bytes > 0 { *bytes as f64 / (us * 1e3) } else { 0.0 };
+        eprintln!("kbench: {:<52} {:>9.2} {:>11.3} {:>8.1} {:>6}", n, us, *bytes as f64 / 1e6, gbs, seen);
+    }
+}
+
 fn kprof_dump() {
     let t = KPROF_T.lock().unwrap();
     let mut v: Vec<_> = t.iter().collect();
@@ -624,6 +638,23 @@ impl Gpu {
                               c.shared_mem_bytes, self.stream, params.as_mut_ptr(), std::ptr::null_mut())
         };
         if r != ffi::HIP_SUCCESS { bail!("{}: {}", name, self.hip.err(r)) }
+        if *KBENCH && (name.starts_with("gemv") || name.starts_with("moe_gemv")) && !self.capturing() {
+            let key = format!("{} g{}x{}x{} b{}", name, c.grid_dim.0, c.grid_dim.1, c.grid_dim.2, c.block_dim.0);
+            let bytes = KBENCH_BYTES.with(|c| c.replace(0));
+            let fresh = { let mut m = KBENCH_T.lock().unwrap(); let e = m.entry(key.clone()).or_insert((0.0, bytes, 0)); e.2 += 1; e.2 == 1 };
+            if fresh {
+                self.hip.check(unsafe { (self.hip.stream_sync)(self.stream) }, "kbench sync")?;
+                let t = std::time::Instant::now();
+                const N: u32 = 200;
+                for _ in 0..N {
+                    unsafe { (self.hip.launch)(f, c.grid_dim.0, c.grid_dim.1, c.grid_dim.2, c.block_dim.0, c.block_dim.1, c.block_dim.2,
+                                                c.shared_mem_bytes, self.stream, params.as_mut_ptr(), std::ptr::null_mut()) };
+                }
+                self.hip.check(unsafe { (self.hip.stream_sync)(self.stream) }, "kbench sync")?;
+                let us = t.elapsed().as_secs_f64() * 1e6 / N as f64;
+                KBENCH_T.lock().unwrap().get_mut(&key).unwrap().0 = us;
+            }
+        }
         if let Some(t) = kt {
             self.hip.check(unsafe { (self.hip.stream_sync)(self.stream) }, &format!("kernel {name} failed"))?;
             let ms = t.elapsed().as_secs_f64() * 1000.0;
@@ -801,6 +832,7 @@ impl Gpu {
     /// `pair.1` (token stride `pair.2`). `hsc` != 0: hc_silu fused into the store of `w` (the kernels' hsc).
     fn gemvq_pair(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, y: u64, y_stride: usize, nt: usize,
                   pair: (i64, i64, i32, f32), z: u32, hsc: f32) -> anyhow::Result<()> {
+        kbench_bytes((w.rows as u64 + if z == 2 { pair.2.max(0) as u64 } else { 0 }) * w.ty.row_bytes(w.cols as u64) as u64);
         // gemvn takes 4 inputs at most. A larger batch (step_rows, Inkling 2's draft verify: up to 16 rows) runs 4 at
         // a time; a part of a quantized x reads its rows and scales where the whole batch's layout put them.
         if nt > 4 {
@@ -820,6 +852,23 @@ impl Gpu {
     fn gemvq_part(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, xdo: i64, y: u64, y_stride: usize, nt: usize, pair: (i64, i64, i32, f32), z: u32, hsc: f32) -> anyhow::Result<()> {
         if nt == 0 { bail!("gemvn: no inputs"); }
         let (ncols, k1) = Self::gemv_cols("gemv", w.ty, w.cols)?;
+        // 2-4 tokens on a pre-quantized x and a Q8_0 matrix whose rows alone are too few warps for the card: split
+        // each row's columns over warps of one block (gemvn_sk) so it runs at least 16 warps a CU.
+        static SK: LazyLock<bool> = LazyLock::new(|| std::env::var("STRATA_GEMVN_SK").map_or(true, |v| v != "0"));
+        // With no pre-quantized x the block quantizes x itself (gemvn's shared-memory layout, cols * 9 / 8 bytes a
+        // token), so gemvq and gemvn keep giving the same bits.
+        let sk_smem = if xq == 0 { nt * w.cols * 9 / 8 } else { 0 };
+        if *SK && (2..=4).contains(&nt) && w.ty == GgmlType::Q8_0 && w.cols % 256 == 0 && w.cols >= 1024 && sk_smem <= self.max_smem {
+            let want = (self.n_cu() * 16).div_ceil(w.rows.max(1));
+            let split = want.next_power_of_two().clamp(1, 8).min(w.cols / 256);
+            if split >= 2 {
+                let grid = w.rows.div_ceil(8 / split) as u32;
+                let c = LaunchConfig { grid_dim: (grid, 1, z), block_dim: (256, 1, 1), shared_mem_bytes: sk_smem as u32 };
+                launch!(self, "gemvn_sk_q8_0", c, w.ptr, x, x_stride as i32, y, y_stride as i32, w.rows as i32, ncols, nt as i32, split as i32, xq,
+                        pair.0, pair.1, pair.2, w.scale, pair.3, xdo, hsc);
+                return Ok(());
+            }
+        }
         let (mut c, mut rpw) = self.gemv_cfg(w.ty, w.rows, w.cols, 1);
         let per = c.shared_mem_bytes;
         c.shared_mem_bytes = if xq == 0 { per * nt as u32 } else { 0 };
@@ -1018,6 +1067,7 @@ impl Drop for Gpu {
     fn drop(&mut self) {
         let _ = self.wait();
         if *KPROF { kprof_dump(); }
+        if *KBENCH { kbench_dump(); }
         for &(s, _, _, _) in self.pinned.read().unwrap().iter() { unsafe { (self.hip.host_unregister)(s as *mut c_void) }; }
         // The runtime outlives this device (`ffi::HIP`), so what the device loaded goes here: 39 MB of host memory an
         // open, 22 MB of it the module. The graphs first, their nodes are this module's kernels.
@@ -1312,7 +1362,7 @@ fn drm_free(total: usize, bus: Option<&str>) -> Option<usize> {
 /// plus the kernels `kernels.cu` compiles only under `STRATA_HIP`.
 fn kernel_names() -> Vec<String> {
     let mut v = crate::cuda::kernel_names_with(false, true);
-    v.extend(["mla_attn_wmma", "idx_score_wmma", "mla_qpack", "swiglu_q2", "hc_up_mix_q8_0", "qsa_sel_hist", "qsa_sel_count", "qsa_sel_write", "rms_norm_streams_q8", "dense_prefetch", "qsa_pool_rows", "rope_neox_rows", "qsa_score_rows", "qsa_select_rows", "moe_group", "moe_gemv_grp_q4_k"].map(String::from));
+    v.extend(["mla_attn_wmma", "idx_score_wmma", "mla_qpack", "swiglu_q2", "hc_up_mix_q8_0", "qsa_sel_hist", "qsa_sel_count", "qsa_sel_write", "rms_norm_streams_q8", "dense_prefetch", "qsa_pool_rows", "rope_neox_rows", "qsa_score_rows", "qsa_select_rows", "moe_group", "moe_gemv_grp_q4_k", "gemvn_sk_q8_0"].map(String::from));
     v
 }
 
@@ -1709,6 +1759,7 @@ impl Backend for Gpu {
     fn mmq(&self, ty: GgmlType) -> bool { self.int8_gemm(ty) }
 
     fn gemv(&self, w: &GpuTensor, x: u64, y: u64) -> anyhow::Result<()> {
+        kbench_bytes((w.rows as u64) * w.ty.row_bytes(w.cols as u64) as u64);
         let (ncols, kn) = Self::gemv_cols("gemv", w.ty, w.cols)?;
         let (c, rpw) = self.gemv_cfg(w.ty, w.rows, w.cols, 1);
         launch!(self, &kn, c, w.ptr, x, y, w.rows as i32, ncols, rpw, 0u64, 0i64, 0i64, 0i32, w.scale, 1.0f32, 0.0f32);
@@ -1771,6 +1822,7 @@ impl Backend for Gpu {
 
     fn moe_gemv(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize,
                 xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64) -> anyhow::Result<()> {
+        kbench_bytes((k * rows * if pair.is_some() { 2 } else { 1 }) as u64 * ty.row_bytes(cols as u64) as u64);
         self.moe_gemv_impl(ty, rows, cols, w, stride, ids, k, x, x_stride, xg, y, pair, xq, *MOE_GRP)
     }
 
@@ -4078,6 +4130,62 @@ mod tests {
                 };
                 run("chunk ext0", &chunk0, 20);
                 run("chunk x200", &chunk, 200);
+            }
+        }
+    }
+
+
+    /// gemvn_sk_q8_0 (the split-column gemvn on a pre-quantized x) against the one-token kernels, token by token:
+    /// the same int8 dot products summed in another order, so equal to float rounding. Shapes: Qwen4's
+    /// hyper-connection read (256 + 4 rows x 8192, silu on the first) and its shared expert (512 + 512 x 2048).
+    #[test]
+    fn gemvn_sk_matches_one_token_kernels() {
+        let Ok(g) = Gpu::new(0) else { eprintln!("skipping: no HIP device"); return };
+        let b: &dyn Backend = &g;
+        let mut st = 4242u32;
+        let mut rnd = move || { st = st.wrapping_mul(1664525).wrapping_add(1013904223); (st >> 9) as f32 / 8388608.0 - 0.5 };
+        let mut mk = |rows: usize, cols: usize, rnd: &mut dyn FnMut() -> f32| -> GpuTensor {
+            let rb = GgmlType::Q8_0.row_bytes(cols as u64);
+            let mut bytes = vec![0u8; rb * rows];
+            for blk in bytes.chunks_mut(34) {
+                let d = half::f16::from_f32(0.01 + 0.02 * rnd().abs()).to_bits().to_le_bytes();
+                blk[0] = d[0]; blk[1] = d[1];
+                for q in &mut blk[2..] { *q = ((rnd() * 254.0) as i8) as u8; }
+            }
+            let gw = g.alloc(bytes.len()).unwrap();
+            b.htod(&bytes, &gw, 0).unwrap();
+            GpuTensor::new(GgmlType::Q8_0, rows, cols, gw)
+        };
+        for (ra, rb_, cols, silu) in [(256usize, 4usize, 8192usize, true), (512, 512, 2048, false)] {
+            let (wa, wb) = (mk(ra, cols, &mut rnd), mk(rb_, cols, &mut rnd));
+            for nt in 2..=4usize {
+                let x: Vec<f32> = (0..nt * cols).map(|_| rnd()).collect();
+                let gx = g.alloc(4 * nt * cols).unwrap();
+                b.put(&x, &gx, 0).unwrap();
+                let xq = g.alloc(2 * nt * cols).unwrap();
+                b.quant_xq(gx.addr(), cols, cols, nt, xq.addr()).unwrap();
+                let (ya, yb) = (g.alloc(4 * nt * ra).unwrap(), g.alloc(4 * nt * rb_).unwrap());
+                if silu { assert!(b.gemvq2_silu(&wa, &wb, gx.addr(), xq.addr(), ya.addr(), yb.addr(), 0.25, nt).unwrap()); }
+                else { b.gemvq2(&wa, &wb, gx.addr(), cols, xq.addr(), ya.addr(), yb.addr(), nt).unwrap(); }
+                g.sync().unwrap();
+                let (got_a, got_b): (Vec<f32>, Vec<f32>) = (b.get(&ya, 0, nt * ra).unwrap(), b.get(&yb, 0, nt * rb_).unwrap());
+                for t in 0..nt {
+                    let xq1 = g.alloc(2 * cols).unwrap();
+                    let xt = gx.addr() + (4 * t * cols) as u64;
+                    b.quant_xq(xt, cols, cols, 1, xq1.addr()).unwrap();
+                    let (ra1, rb1) = (g.alloc(4 * ra).unwrap(), g.alloc(4 * rb_).unwrap());
+                    if silu { assert!(b.gemvq2_silu(&wa, &wb, xt, xq1.addr(), ra1.addr(), rb1.addr(), 0.25, 1).unwrap()); }
+                    else { b.gemvq2(&wa, &wb, xt, cols, xq1.addr(), ra1.addr(), rb1.addr(), 1).unwrap(); }
+                    g.sync().unwrap();
+                    let (ref_a, ref_b): (Vec<f32>, Vec<f32>) = (b.get(&ra1, 0, ra).unwrap(), b.get(&rb1, 0, rb_).unwrap());
+                    for (got, refv, n) in [(&got_a[t * ra..(t + 1) * ra], &ref_a, ra), (&got_b[t * rb_..(t + 1) * rb_], &ref_b, rb_)] {
+                        let scale = refv.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6);
+                        for i in 0..n {
+                            let e = (got[i] - refv[i]).abs() / scale;
+                            assert!(e < 1e-5, "cols {cols} nt {nt} token {t} row {i}: {} vs {} (rel {e})", got[i], refv[i]);
+                        }
+                    }
+                }
             }
         }
     }

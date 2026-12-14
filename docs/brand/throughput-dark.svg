@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 240" width="680" height="240" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <title>Qwen4-35B-A3B Q4_K_M, 4 chats at once on an RX 9070 XT: Strata, RustingStrata 1.8.4 and Strata-Red, tok/s</title>
+  <text x="0" y="16" font-size="14" font-weight="600" fill="#F0F6FC">Qwen4-35B-A3B Q4_K_M, 4 chats at once, RX 9070 XT (total tok/s)</text>
+  <rect x="0" y="28" width="10" height="10" fill="#C2C8CF"/><text x="16" y="37" font-size="12" fill="#9198A1">Strata (Qwen4 RDNA4 port)</text>
+  <rect x="213" y="28" width="10" height="10" fill="#6B7078"/><text x="229" y="37" font-size="12" fill="#9198A1">RustingStrata 1.8.4</text>
+  <rect x="384" y="28" width="10" height="10" fill="#ED1C24"/><text x="400" y="37" font-size="12" fill="#9198A1">Strata-Red</text>
+  <line x1="110.0" y1="52" x2="110.0" y2="220" stroke="#3D444D" stroke-width="1"/>
+  <text x="110.0" y="235" font-size="11" text-anchor="middle" fill="#9198A1">0</text>
+  <line x1="260.0" y1="52" x2="260.0" y2="220" stroke="#3D444D" stroke-width="1"/>
+  <text x="260.0" y="235" font-size="11" text-anchor="middle" fill="#9198A1">60</text>
+  <line x1="410.0" y1="52" x2="410.0" y2="220" stroke="#3D444D" stroke-width="1"/>
+  <text x="410.0" y="235" font-size="11" text-anchor="middle" fill="#9198A1">120</text>
+  <line x1="560.0" y1="52" x2="560.0" y2="220" stroke="#3D444D" stroke-width="1"/>
+  <text x="560.0" y="235" font-size="11" text-anchor="middle" fill="#9198A1">180</text>
+  <text x="100" y="95.0" font-size="13" text-anchor="end" fill="#F0F6FC">No thinking</text>
+  <rect x="110" y="56" width="242.5" height="18" fill="#C2C8CF"/>
+  <text x="358.5" y="69.5" font-size="12" fill="#9198A1">97.0</text>
+  <rect x="110" y="78" width="326.5" height="18" fill="#6B7078"/>
+  <text x="442.5" y="91.5" font-size="12" fill="#9198A1">130.6</text>
+  <rect x="110" y="100" width="361.2" height="18" fill="#ED1C24"/>
+  <text x="477.2" y="113.5" font-size="12" fill="#F0F6FC" font-weight="600">144.5<tspan dx="10" fill="#ED1C24">1.49× Strata</tspan></text>
+  <text x="100" y="179.0" font-size="13" text-anchor="end" fill="#F0F6FC">Thinking</text>
+  <rect x="110" y="140" width="300.8" height="18" fill="#C2C8CF"/>
+  <text x="416.8" y="153.5" font-size="12" fill="#9198A1">120.3</text>
+  <rect x="110" y="162" width="372.5" height="18" fill="#6B7078"/>
+  <text x="488.5" y="175.5" font-size="12" fill="#9198A1">149.0</text>
+  <rect x="110" y="184" width="419.0" height="18" fill="#ED1C24"/>
+  <text x="535.0" y="197.5" font-size="12" fill="#F0F6FC" font-weight="600">167.6<tspan dx="10" fill="#ED1C24">1.39× Strata</tspan></text>
+</svg>

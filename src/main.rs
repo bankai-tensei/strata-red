@@ -243,13 +243,13 @@ struct Engine {
     /// Cap tokens inside `<think>` in `chat` and `serve`, then inject `</think>\n\n` so the model answers immediately (0 = unlimited). A request's `thinking_budget` overrides it.
     #[arg(long, default_value_t = 0)]
     thinking_budget: usize,
-    /// What `--thinking-budget` injects when it runs out: `close` (`</think>\n\n` at once) or `wrap-up` (the Python
-    /// strata server's "\n\nI have thought about this long enough; time to give my answer.\n</think>\n\n", at a whole
+    /// What `--thinking-budget` injects when it runs out: `close` (`</think>\n\n` at once) or `wrap-up` (the sentence other
+    /// servers insert, "\n\nI have thought about this long enough; time to give my answer.\n</think>\n\n", at a whole
     /// character; the sentence stays in the reasoning, and with no room left to answer after it the reply ends there).
     /// A request's `thinking_close` overrides it.
     #[arg(long, value_name = "close|wrap-up", default_value = "close")]
     thinking_close: rusting_strata::chat::ThinkClose,
-    /// Leave room for the answer, as the Python strata server does: without a thinking budget, a reply of at least
+    /// Leave room for the answer, as other servers do by default: without a thinking budget, a reply of at least
     /// 1024 tokens (`max_tokens`, else the rest of the context) closes its thinking at that less a quarter (at least
     /// 512, at most half); a budget that would leave less is cut down to it. A request's `thinking_answer_room` overrides it.
     #[arg(long, default_value_t = false, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]

@@ -43,7 +43,7 @@ fn gguf_tokenizer_matches_tokenizer_json() {
 }
 
 /// `--thinking-close wrap-up`: the injected text tokenizes with `</think>` as its one special token and decodes back
-/// to itself, so the reply text (and its reasoning / answer split) is what the Python strata server injects.
+/// to itself, so the reply text (and its reasoning / answer split) is what other servers inject.
 /// Needs only the Qwen4 file (`STRATA_QWEN4`; the first shard of a split file holds the tokenizer). Skips when missing.
 #[test]
 fn thinking_wrap_up_tokens() {

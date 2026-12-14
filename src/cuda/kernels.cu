@@ -1457,6 +1457,72 @@ ITYPES(DEF_IGEMV)
     }
 ITYPES(DEF_IGEMVN)
 
+#if STRATA_HIP
+// gemvn_sk: gemvn on a pre-quantized x (gemvn's xq layout) for a Q8_0 matrix with too few rows to fill the card.
+// Each row's super-blocks are split over `split` warps of one block (8 warps: 8 / split rows a block); the partial
+// sums meet in shared memory and are added in warp order, so a launch is deterministic. Qwen4's hyper-connection
+// read (256 + 4 rows x 8192 Q8_0, 4 tokens) ran 32 blocks at 52 us a launch (43 GB/s) on gfx1201.
+template <int T, int SBB, int NT>
+__device__ __forceinline__ void gemvn_sk_body(const u8* __restrict__ w, float* y, int ys, int rows, int cols, int split,
+                                              const signed char* qs, const float* xd, float sc, float hsc) {
+    __shared__ float part[8][4];
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int rpb = 8 / split, row = blockIdx.x * rpb + warp / split, p = warp % split;
+    int nsb = cols >> 8, s0 = nsb * p / split, s1 = nsb * (p + 1) / split;
+    float acc[NT] = {};
+    if (row < rows) {
+        const u8* wr = w + (size_t)row * ROWB(cols, SBB);
+        for (int s = s0; s < s1; s++) {
+            QR<T> raw;
+            raw.load(wr + (size_t)s * SBB, lane);
+            int2 xq[NT]; float dx[NT];
+#pragma unroll
+            for (int t = 0; t < NT; t++) {
+                xq[t] = *(const int2*)(qs + t * cols + s * 256 + lane * 8);
+                dx[t] = xd[t * (cols >> 5) + s * 8 + (lane >> 2)];
+            }
+            int lo, hi; float d, m = 0.0f;
+            raw.dec(lane, lo, hi, d, m);
+#pragma unroll
+            for (int t = 0; t < NT; t++) {
+                acc[t] += d * dx[t] * (float)__dp4a(lo, xq[t].x, __dp4a(hi, xq[t].y, 0));
+                if (QI<T>::MIN) acc[t] -= m * dx[t] * (float)__dp4a(0x01010101, xq[t].x, __dp4a(0x01010101, xq[t].y, 0));
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NT; t++) {
+        float a = warp_sum(acc[t]);
+        if (lane == 0) part[warp][t] = a;
+    }
+    __syncthreads();
+    if (p == 0 && lane < NT && row < rows) {
+        float v = 0.0f;
+        for (int q = 0; q < split; q++) v += part[warp + q][lane];
+        v *= sc;
+        y[(size_t)lane * ys + row] = hsc != 0.0f ? silu(v * hsc) : v;
+    }
+}
+// x: with xq 0, the block quantizes the nt rows of x (xs_ floats apart) into shared memory as gemvn does, so the
+// two give the same bits.
+extern "C" __global__ void __launch_bounds__(256) gemvn_sk_q8_0(const u8* w, const float* x, int xs_, float* y, int ys, int rows,
+                                                               int cols, int nt, int split, const signed char* xq, long long w2,
+                                                               long long y2, int rows2, float sc1, float sc2, long long xdo, float hsc) {
+    extern __shared__ __align__(16) signed char sx[];
+    float sc = blockIdx.z ? sc2 : sc1, h = blockIdx.z ? 0.0f : hsc;
+    w += blockIdx.z * w2; y = (float*)((char*)y + blockIdx.z * y2); if (blockIdx.z) rows = ys = rows2;
+    if (!xq) {
+        for (int t = 0; t < nt; t++)
+            quant_x<false>(x + (size_t)t * xs_, cols, sx + t * cols, (float*)(sx + nt * cols) + t * (cols >> 5));
+        xq = sx; xdo = (long long)nt * cols;
+    }
+    const float* xd = (const float*)(xq + xdo);
+    if (nt == 2) gemvn_sk_body<8, 272, 2>(w, y, ys, rows, cols, split, xq, xd, sc, h);
+    else if (nt == 3) gemvn_sk_body<8, 272, 3>(w, y, ys, rows, cols, split, xq, xd, sc, h);
+    else gemvn_sk_body<8, 272, 4>(w, y, ys, rows, cols, split, xq, xd, sc, h);
+}
+#endif
+
 // gemvr: gemvn over an indexed subset of rows: y[t * rows + i] = W[ids[i]] x[t] for i < rows, t < nt <= 4 (the MTP
 // draft head's shortlist). x as in gemvn: quantized into shared memory here, or pre-quantized (xq, scales xdo bytes on).
 #define DEF_IGEMVR(T, NAME, SBB) DEF_IGEMVR_(T, NAME, SBB, false) DEF_IGEMVR_(T, NAME##_p, SBB, true)

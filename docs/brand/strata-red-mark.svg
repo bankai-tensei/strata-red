@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <title>Strata-Red mark</title>
+  <!-- A die whose strata are cut by a fault: the right block is offset half a layer (= the fork). -->
+  <defs>
+    <clipPath id="sr-die"><polygon points="26,4 118,4 124,10 124,118 118,124 10,124 4,118 4,26"/></clipPath>
+    <clipPath id="sr-l"><polygon points="0,0 71,0 55,128 0,128"/></clipPath>
+    <clipPath id="sr-r"><polygon points="78,0 128,0 128,128 62,128"/></clipPath>
+  </defs>
+  <g>
+    <polygon points="26,4 118,4 124,10 124,118 118,124 10,124 4,118 4,26" fill="#121214"/>
+    <g clip-path="url(#sr-die)">
+      <g clip-path="url(#sr-l)">
+        <rect x="0" y="10" width="128" height="17" fill="#F2353C"/>
+        <rect x="0" y="34" width="128" height="17" fill="#ED1C24"/>
+        <rect x="0" y="58" width="128" height="17" fill="#DA151D"/>
+        <rect x="0" y="82" width="128" height="17" fill="#C41018"/>
+        <rect x="0" y="106" width="128" height="17" fill="#A90C14"/>
+        <rect x="0" y="130" width="128" height="17" fill="#8E0A11"/>
+      </g>
+      <g clip-path="url(#sr-r)">
+        <rect x="0" y="-2" width="128" height="17" fill="#F2353C"/>
+        <rect x="0" y="22" width="128" height="17" fill="#ED1C24"/>
+        <rect x="0" y="46" width="128" height="17" fill="#DA151D"/>
+        <rect x="0" y="70" width="128" height="17" fill="#C41018"/>
+        <rect x="0" y="94" width="128" height="17" fill="#A90C14"/>
+        <rect x="0" y="118" width="128" height="17" fill="#8E0A11"/>
+      </g>
+    </g>
+  </g>
+</svg>

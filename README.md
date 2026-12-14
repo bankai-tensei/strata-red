@@ -1,171 +1,137 @@
-# RustingStrata
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/strata-red-logo-dark.svg">
+    <img alt="Strata-Red" src="docs/brand/strata-red-logo-light.svg" width="560">
+  </picture>
+</p>
 
-[![Reviewed by Aletheore](https://img.shields.io/badge/Reviewed%20by-Aletheore-16140F)](https://aletheore.com)
+<p align="center">
+  <b>An unofficial fork of <a href="https://github.com/RustingStudio/RustingStrata">RustingStrata</a> by Vasyl Trefilov,
+  tuned for the AMD Radeon RX 9070 XT (RDNA4, gfx1201) on ROCm.</b><br>
+  Based on RustingStrata 1.8.4 · RustingStrata License 1.0 · not affiliated with or endorsed by the RustingStrata project
+</p>
 
-RustingStrata is a pure-Rust inference engine for GGUF models, built for MoE models that do not fit in VRAM. Experts
-that do not fit in VRAM run on the CPU at the same time as the GPU work. It runs on CUDA and Vulkan with no C++ build
-step and no ggml, and it has a chat page and an OpenAI-compatible server.
+<p align="center"><b>1.49× Strata without thinking and 1.39× with it, 4 chats at once on one RX 9070 XT.</b></p>
 
-Supported models: Qwen3, Qwen3-Next, Qwen3.5/3.6, Qwen3.8-Flash-Next, Qwen4-35B-A3B, MiniCPM5, Recursive Flint, Gemma 4,
-DeepSeek-V4.1-Flash, GLM-5.3-Flash, Hy4-flash, Inkling 2 Mini, Kolibri 1.1, GigaChat 4 and Ternary Bonsai 2. The GGUF
-types and the notes for each model are in [docs/MODELS.md](docs/MODELS.md).
+---
 
-Version 1.8.4.
+Strata-Red keeps RustingStrata as it is (a pure-Rust GGUF engine for MoE models that do not fit in VRAM, with the
+experts that do not fit running on the CPU beside the GPU) and changes the HIP backend's decode of several chats at
+once (`serve --parallel N`). Everything else, and the upstream documentation, is RustingStrata's:
+[the upstream README](docs/RUSTINGSTRATA_README.md), [USAGE.md](docs/USAGE.md), [HIP.md](docs/HIP.md).
 
 ## Numbers
 
-Qwen3.6-35B-A3B on an RTX 3060 12 GB (Ryzen 5 7600X, 32 GB RAM), CUDA, greedy, against llama.cpp tuned for the same
-file. Neither file fits in VRAM.
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/throughput-dark.svg">
+    <img alt="4 chats at once, total tok/s. No thinking: Strata 97.0, RustingStrata 1.8.4 130.6, Strata-Red 144.5. Thinking: 120.3, 149.0, 167.6" src="docs/brand/throughput-light.svg" width="680">
+  </picture>
+</p>
 
-| | RustingStrata | llama.cpp |
-|---|---|---|
-| UD-Q5_K_M (25.2 GiB), decode after a 4K prompt | **80.5 tok/s** | 64.4 |
-| UD-Q5_K_M, prefill of a 4K prompt | **1530 tok/s** | 1118-1122 |
-| UD-Q2_K_XL (11.7 GiB), decode after a 4K prompt | **113.4 tok/s** | 66.5 |
-| UD-Q2_K_XL, prefill of a 4K prompt | 2216 tok/s | ~2236 |
+Three engines on the same machine, the same model file and the same load:
 
-### Many users at once
+- **Strata**: the Qwen4 port of the [Strata](https://github.com/Niko1221/Strata) MoE engine for RDNA4
+  ([markldn/Strata](https://github.com/markldn/Strata), branch `qwen4-35b-a3b-port`). It was built from source for
+  gfx1201, with local patches to load the same Q4_K_M file through its own layout and expert pack.
+- **RustingStrata 1.8.4**, calibrated (`rustingstrata calibrate`).
+- **Strata-Red**, calibrated.
 
-`serve --parallel N` decodes the requests together in one batched forward (CUDA). The table is total decode tok/s on
-the same machine. The load script is `tools/loadtest.py`: N streamed chats at once, 128 reply tokens each, greedy.
+The machine: an RX 9070 XT 16 GB, a Ryzen 7 5700X and 48 GB RAM, under WSL2 (Ubuntu, ROCm 7.2.4). The model:
+Qwen4-35B-A3B Q4_K_M (21 GB, so part of the experts run on the CPU). Each engine served 4 slots with 32K context;
+RustingStrata and Strata-Red ran `--kv q8 --vram-margin 1024`.
 
-| Clients | Qwen3-4B, RustingStrata (Q4_K_M) | Qwen3-4B, vLLM 0.33 (bf16) | Qwen3.6-35B-A3B UD-Q5_K_M, RustingStrata |
-|---:|---:|---:|---:|
-| 1 | 91.3 | 36.7 | 49.0 |
-| 4 | 228.1 | 139.9 | 88.9 |
-| 16 | 799.0 | 520.1 | 100.7 |
-| 64 | 1698 | 1688-1765 | 129.3 |
+Each round restarts the server and sends one warm-up request. Then it sends 16 chats without thinking (up to 512
+tokens each) and 8 with thinking (up to 2048), 4 at a time, greedy. Total tok/s is completion tokens over wall time.
+Every round:
 
-- vLLM runs bf16 weights and RustingStrata runs Q4_K_M, so the Qwen3-4B columns are not like for like.
-- The 27 GB MoE file does not fit on the 12 GB card, so vLLM was not run on it.
-- The MoE column moves by about 30% between runs on this machine.
+| total tok/s, 4 chats at once | No thinking | Thinking | Peak decode |
+|---|---|---|---|
+| Strata | 96 / 98 | 120 / 121 / 120 | - |
+| RustingStrata 1.8.4 | 130.0 / 131.1 | 152.3 / 145.7 | 189.8 / 191.8 |
+| **Strata-Red** | **142.0 / 147.0** | **164.5 / 170.6** | **213.9 / 229.8** |
+| Strata-Red against Strata | **1.49×** | **1.39×** | |
+| Strata-Red against RustingStrata 1.8.4 | 1.11× | 1.12× | 1.16× |
 
-The method, Vulkan, the other models and the quality checks are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+- Peak decode is the server's highest decode reading. Strata does not print one.
+- Strata was measured earlier the same day, with the same script and prompts. Its rounds did not alternate with
+  Strata-Red's.
+- Strata closes a long thought with its thinking budget. The two RustingStrata builds have no budget by default, so
+  a thought can run to the token limit.
+- Runs move by up to about 6% between rounds on this machine.
+- One chat at a time is unchanged against RustingStrata 1.8.4 (and was 61 tok/s against Strata's 53): the work is
+  in the batched decode step.
 
-## Install
+## What changed
 
-```powershell
-# Windows: installs to %LOCALAPPDATA%\Programs\RustingStrata, adds it to PATH, makes a Start menu entry
-irm https://raw.githubusercontent.com/RustingStudio/RustingStrata/main/install.ps1 | iex
-```
+Per the license, these are the significant modifications to RustingStrata 1.8.4:
 
-```bash
-# Linux x86_64: installs to ~/.local/bin
-curl -fsSL https://raw.githubusercontent.com/RustingStudio/RustingStrata/main/install.sh | sh
+- **Batched decode step on PLE models.** `step_rows` (one decode step for several chats) runs the DeltaNet and
+  attention kernels of all rows in one launch per layer, reading each row's state through a pointer table, instead of
+  one launch per row (new backend calls `conv_silu_rows_nn`, `deltanet_rows_gated`, `qsa_pool_rows`,
+  `rope_neox_rows`, `qsa_select_rows`, `attn_rows_qsa`, with new HIP kernels where the old ones could not take a
+  table). The path now also runs on models with
+  per-layer embeddings (Qwen4): there the step's graph is keyed by the slots in row order, since each row's PLE ring
+  is an address in the graph. A 4-chat step of Qwen4 goes from 1389 launches to 1009. `STRATA_ROWS_BATCH=0` turns it
+  off.
+- **Split-column Q8_0 GEMV for 2-4 tokens** (`gemvn_sk_q8_0`). A Q8_0 matrix with too few rows to fill the card (the
+  hyper-connection read, 256 + 4 rows x 8192) ran one row a warp, 32 blocks, at 52 us a launch for 4 tokens. Its
+  columns are now split over the warps of a block and summed in a fixed order: 14.6 us. A float x is quantized in
+  the block as gemvn does, so `gemvq` and `gemvn` still give the same bits. `STRATA_GEMVN_SK=0` turns it
+  off.
+- **Memory.** A small-buffer suballocator under `alloc`, the saved state of each `--parallel` slot in pinned host
+  memory, and `STRATA_KV_HOST=all` working under WSL (pinned host memory through `hipHostMalloc`).
+- **RDNA:** a DPP reduction in `quant8`; the attention split count follows `gq_min` on HIP.
+- **Thinking budget:** `--thinking-close close|wrap-up` and `--thinking-answer-room` (also per request as
+  `thinking_close` and `thinking_answer_room`). `wrap-up` closes the thinking with
+  `I have thought about this long enough; time to give my answer.` instead of a bare `</think>`. See
+  [USAGE.md](docs/USAGE.md).
+- **Diagnostics:** `STRATA_STEP_PROF=1` prints where each batched decode step's time goes (prep, forward, routing
+  bookkeeping, CPU expert time); `STRATA_KBENCH=1` with `STRATA_NO_GRAPH=1` times every GEMV shape the model runs and
+  prints its read rate at exit.
+- **Opt-in only, measured slower here:** one weight read of `hc_up_mix_q8_0` for all rows (`STRATA_HC_SHARED=1`) and a
+  grouped MoE GEMV for rows that share an expert (`STRATA_MOE_GRP=1`).
 
-# Arch Linux (AUR)
-yay -S rustingstrata-bin
+### Tried and left out
 
-# From source (Rust 2024 edition; on Windows install the Visual Studio C++ Build Tools first)
-cargo build --release    # the binary is target/release/rustingstrata
-```
+Measured the same way and not kept: `--short 16` (no-thinking 9% slower), `--threads 8` (slower), the dense prefetch
+off (6% slower), more experts in VRAM through host KV or a smaller prefill chunk (no gain: the decode step is GPU-bound,
+the CPU expert work overlaps it), fewer expert-cache swaps (hit rate down, no gain), and a 4-rows-a-warp float GEMV
+(slower than the existing one).
 
-Binaries are also on the [releases page](https://github.com/RustingStudio/RustingStrata/releases).
+## Correctness
 
-`rustingstrata update` replaces the binary with the newest release. `rustingstrata update --check` only says whether
-one is out, and `serve` prints a line at start when one is. A binary from a package manager (the AUR package) is
-updated with that package manager.
+- `tools/parity.py` against llama.cpp, 6 prompts x 32 tokens teacher-forced: 189/192 top-1 agreement
+  (RustingStrata 1.8.4: 188/192).
+- New GPU tests in `src/hip/mod.rs`: `gemvn_sk_matches_one_token_kernels` (2-4 tokens against each token alone
+  through the one-token kernels, at Qwen4's shapes), `phase2a_batched_rows_match_loop` (the batched step against the
+  per-row loop), and the suballocator and pinned-buffer tests.
+- `cargo test --release` passes on this machine except `drm_free_finds_the_device_by_its_pci_address`, which looks for
+  the card in `/sys/class/drm`; WSL has none there (the same on RustingStrata 1.8.4).
+- Replies with and without thinking read on topic at 4 chats at once.
+- Greedy replies are not compared bit for bit: RustingStrata 1.8.4 itself does not repeat its own greedy text from one
+  run to the next on this machine (the CPU experts' sums vary), so the check is parity plus reading.
 
-### GPU requirements
+## Running under WSL
 
-`--gpu` picks CUDA when it loads, else Vulkan. `--backend cuda`, `--backend vulkan` or `--backend hip` chooses one.
-
-| Backend | Needs |
-|---|---|
-| CUDA | An NVIDIA driver with the CUDA NVRTC library. Volta (sm_70), Turing (sm_75) and Ampere or newer (sm_80+). |
-| Vulkan | A Vulkan 1.3 driver with int8/16/64 and subgroup size 32 or a fixed 64. shaderFloat64 is used where present; without it (Intel Arc) the FP64-free kernel variants run, see [docs/INTEL_ARC.md](docs/INTEL_ARC.md). |
-| HIP | A ROCm runtime with hiprtc (`libamdhip64.so`, `libhiprtc.so`). Experimental: see [docs/HIP.md](docs/HIP.md). |
-
-- The first CUDA run compiles the kernels (~15 s) and caches them. HIP compiles for the card's `gfx` target on first
-  use.
-- CUDA 13 dropped Volta, so a V100 needs the 12.x toolkit. Pascal and older cards use Vulkan.
-- NVRTC is found by name: `libnvrtc.so`, or `nvrtc64_130_0.dll` or `nvrtc64_120_0.dll` on Windows (on `PATH` or
-  under `%CUDA_PATH%\bin`). `STRATA_NVRTC` names another file. Without NVRTC the run falls back to Vulkan.
-- A Vulkan driver without one of the features is refused at start, with the list of what it lacks.
-- A user runs Inkling 2 Mini on an Intel Arc B580 with Vulkan.
-
-Every GPU tried so far is in [docs/SUPPORTED_GPUS.md](docs/SUPPORTED_GPUS.md).
-
-### Uninstall
-
-Delete the binary and the data folders. The models folder can be large: keep it if other tools use the files.
-
-```bash
-rm ~/.local/bin/rustingstrata           # AUR: yay -R rustingstrata-bin
-rm -r ~/.cache/rusting_strata           # kernels, calibration, expert profiles
-rm -r ~/.local/share/rusting_strata     # downloaded models, usage stats
-```
-
-Windows (PowerShell):
-
-```powershell
-Remove-Item -Recurse "$env:LOCALAPPDATA\Programs\RustingStrata", "$env:LOCALAPPDATA\rusting_strata"
-Remove-Item "$([Environment]::GetFolderPath('Programs'))\RustingStrata.lnk"
-$d = "$env:LOCALAPPDATA\Programs\RustingStrata"
-[Environment]::SetEnvironmentVariable('Path', ((([Environment]::GetEnvironmentVariable('Path','User')) -split ';') -ne $d) -join ';', 'User')
-```
-
-`XDG_CACHE_HOME`, `XDG_DATA_HOME` and `--models-dir` move these folders: delete them where you pointed them. Models
-that the chat page found in the Hugging Face or llama.cpp cache stay there.
-
-## Quick start
-
-Run `rustingstrata` with no arguments, or double-click `rustingstrata.exe` on Windows. It starts a server on
-http://127.0.0.1:8080 and opens the chat page. The chat page downloads models from Hugging Face and switches between
-the models in your models folder.
-
-Any app that takes an OpenAI-compatible address can use `http://127.0.0.1:8080/v1` (Open WebUI, Jan, SillyTavern,
-code editors).
-
-`rustingstrata interface` asks a few questions in the terminal, prints the command they make and runs it.
-
-With flags:
-
-```bash
-M=path/to/model.gguf
-
-rustingstrata serve --gpu --open               # the chat page; it downloads models
-rustingstrata calibrate --model $M --dry-run   # preview what calibrate will measure
-rustingstrata calibrate --model $M             # once per model and machine: finds the fastest settings
-rustingstrata chat --model $M --gpu            # --think false turns thinking off, --temp 0.7 samples
-rustingstrata generate --model $M --gpu --prompt "Write a haiku about rivers." -n 128
-rustingstrata serve --model $M --gpu --addr 127.0.0.1:8080
-rustingstrata serve --model $M --gpu --pretty --graph --status-interval 250ms   # live metrics and speed graphs
-rustingstrata bench --model $M --gpu --pp 512,4096 --tg 128
-```
-
-Without `--gpu` the model runs on the CPU reference, which is slow and meant for checking. On a machine without a
-usable GPU, use `--fast-cpu`. DeepSeek, GLM, Hy4 and Inkling 2 open the GPU by themselves.
-
-## Docs
-
-- [USAGE.md](docs/USAGE.md): every command and flag, the chat page, the server API, prompt caching, several GPUs.
-- [MODELS.md](docs/MODELS.md): supported models and GGUF types, and the notes for each model.
-- [HOSTING.md](docs/HOSTING.md): running a server for other people.
-- [RPC.md](docs/RPC.md): running the first layers on a GPU in another machine.
-- [CALIBRATION.md](docs/CALIBRATION.md): `rustingstrata calibrate` and the file it writes.
-- [BENCHMARKS.md](docs/BENCHMARKS.md): every model against llama.cpp. Older runs are in the
-  [benchmark history](docs/README.md#benchmark-history).
-- [SUPPORTED_GPUS.md](docs/SUPPORTED_GPUS.md), [AMD.md](docs/AMD.md), [HIP.md](docs/HIP.md): the GPUs tried so far,
-  AMD notes, the HIP backend.
-- [VISION.md](docs/VISION.md): image input. [LORA.md](docs/LORA.md): LoRA adapters.
-- [ROADMAP.md](ROADMAP.md): what is planned. Ideas from users are welcome.
-
-## Development
+Start the server with `--vram-margin 1024` (or more). At the default 512 MB the engine's VRAM plus the Windows
+desktop's can go past the card, and the first expert upload then never returns under WSL (RustingStrata 1.8.4 too).
 
 ```bash
 cargo build --release
-cargo test --release      # GPU tests need the model: STRATA_MODEL=path/to/model.gguf
-python -I tools/parity.py $M --extra=--gpu --tag gpu   # agreement with llama.cpp (needs llama-server once)
+M=path/to/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
+HSA_ENABLE_DXG_DETECTION=1 target/release/rustingstrata calibrate --model $M --backend hip
+HSA_ENABLE_DXG_DETECTION=1 target/release/rustingstrata serve --model $M --gpu --backend hip \
+  --parallel 4 --ctx 32768 --kv q8 --vram-margin 1024
 ```
 
-CI only builds, so run the tests before a pull request.
+Strata-Red is source only: there are no release binaries, and the install scripts in the upstream README install
+RustingStrata, not this fork.
 
-The command line is in `src/main.rs`, the HTTP server in `src/serve.rs`, the CPU reference forward in `src/model.rs`
-and the GPU forward in `src/gpu_model.rs`. The GPU backends are `src/cuda/`, `src/vulkan/` and `src/hip/`.
+## License and credit
 
-## License
+Strata-Red is a modified version of RustingStrata and is distributed under the same
+[RustingStrata License 1.0](LICENSE.md). RustingStrata was created by **Vasyl Trefilov**; the changes listed above are
+this fork's. The Strata-Red name and logo are this fork's and do not imply endorsement by the RustingStrata project.
 
-RustingStrata is released under the [RustingStrata License 1.0](LICENSE.md). You may use, modify and distribute it,
-including for commercial services, as long as you keep the license and credit Vasyl Trefilov as the original author.
-You may not sell RustingStrata itself.
+Uses RustingStrata by Vasyl Trefilov.
