@@ -8,7 +8,7 @@
 <p align="center">
   <b>An unofficial fork of <a href="https://github.com/RustingStudio/RustingStrata">RustingStrata</a> by Vasyl Trefilov,
   tuned for the AMD Radeon RX 9070 XT (RDNA4, gfx1201) on ROCm.</b><br>
-  Based on RustingStrata 1.8.4 · RustingStrata License 1.0 · not affiliated with or endorsed by the RustingStrata project
+  Based on RustingStrata 1.8.5 · RustingStrata License 1.0 · not affiliated with or endorsed by the RustingStrata project
 </p>
 
 <p align="center"><b>1.49× Strata without thinking and 1.39× with it, 4 chats at once on one RX 9070 XT.</b></p>
