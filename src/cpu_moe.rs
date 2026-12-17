@@ -4651,11 +4651,53 @@ fn group_rows(mats: &[(Tensor, &[usize])], xs: &[Vec<f32>], out: &mut [f32]) {
     });
 }
 
-/// Weighted sum of the given routed experts of layer `il` applied to `h` (no router, no shared expert).
+/// Width of the routed experts' input and output in layer `il`: n_embd, or the latent size of a latent MoE
+/// (NemoChonk: the experts read `ffn_latent_down x` and their sum goes through `ffn_latent_up`).
+pub fn expert_width(m: &Model, il: usize) -> usize {
+    m.w.layer(il, "ffn_down_exps.weight").map_or(m.cfg.n_embd, |d| d.rows / m.cfg.n_expert.max(1))
+}
+
+/// Whether layer `il`'s routed experts have no gate matrix: `down(act(up x))` with the clamped squared ReLU
+/// (`ModelConfig::relu2_clamp`), as NemoChonk's are.
+pub fn experts_ungated(m: &Model, il: usize) -> bool {
+    m.w.layer(il, "ffn_gate_exps.weight").is_err() && m.w.layer(il, "ffn_up_exps.weight").is_ok()
+}
+
+/// The unweighted outputs of non-gated experts, one per (input, expert) pair, in pair order: up rows for every pair
+/// in one parallel pass, the activation, then down rows in a second pass (as `expert_rows_two_pass`).
+fn ungated_rows(m: &Model, il: usize, xs: &[&[f32]], es: &[usize]) -> Vec<f32> {
+    let c = &m.cfg;
+    let t = |s: &str| m.w.layer(il, s).unwrap_or_else(|e| panic!("{e:#}"));
+    let (up, down, n) = (t("ffn_up_exps.weight"), t("ffn_down_exps.weight"), c.n_expert);
+    let (ff, width, k) = (up.rows / n, down.rows / n, es.len());
+    let ups: Vec<Tensor> = es.iter().map(|&e| up.expert(e, n)).collect();
+    let mut a = vec![0f32; k * ff];
+    batch_rows(&ups, xs, &mut a);
+    for v in &mut a { *v = crate::model::relu2_clamped(*v, c.relu2_clamp); }
+    let acts: Vec<&[f32]> = a.chunks_exact(ff).collect();
+    let ds: Vec<Tensor> = es.iter().map(|&e| down.expert(e, n)).collect();
+    let mut o = vec![0f32; k * width];
+    batch_rows(&ds, &acts, &mut o);
+    for (j, (oj, &e)) in o.chunks_exact_mut(width).zip(es).enumerate() {
+        m.lora_delta(&format!("blk.{il}.ffn_down_exps.weight"), acts[j], oj, Some(e));
+    }
+    o
+}
+
+/// Weighted sum of the given routed experts of layer `il` applied to `h` (no router, no shared expert). `h` and the
+/// result are `expert_width` wide.
 pub fn experts(m: &Model, il: usize, h: &[f32], sel: &[(usize, f32)]) -> Vec<f32> {
     let c = &m.cfg;
-    let mut y = vec![0f32; c.n_embd];
+    let mut y = vec![0f32; expert_width(m, il)];
     if sel.is_empty() { return y; }
+    if experts_ungated(m, il) {
+        let es: Vec<usize> = sel.iter().map(|&(e, _)| e).collect();
+        let o = ungated_rows(m, il, &[h], &es);
+        for (oj, &(_, w)) in o.chunks_exact(y.len()).zip(sel) {
+            for (yy, oo) in y.iter_mut().zip(oj) { *yy += w * oo; }
+        }
+        return y;
+    }
     let t = |s: &str| m.w.layer(il, s).unwrap_or_else(|e| panic!("{e:#}"));
     let (gate, up, down) = (t("ffn_gate_exps.weight"), t("ffn_up_exps.weight"), t("ffn_down_exps.weight"));
     let (n, ff, k) = (c.n_expert, c.n_ff_exp, sel.len());
@@ -5364,12 +5406,12 @@ impl MultiExpertScratch {
 /// All tokens share the two parallel passes of `experts` (gate and up, then down), so a batch costs no more passes
 /// than one token: a pass per expert costs more in thread wake-ups than the experts two tokens share save.
 pub fn experts_multi(m: &Model, il: usize, hs: &[Vec<f32>], sels: &[Vec<(usize, f32)>]) -> Vec<Vec<f32>> {
-    let c = &m.cfg;
-    let mut ys = vec![vec![0f32; c.n_embd]; hs.len()];
+    let width = expert_width(m, il);
+    let mut ys = vec![vec![0f32; width]; hs.len()];
     // (token, expert, weight) of every routed expert, in token and router order.
     let pairs: Vec<(usize, usize, f32)> = sels.iter().enumerate().flat_map(|(t, s)| s.iter().map(move |&(e, w)| (t, e, w))).collect();
     let o = expert_rows(m, il, hs, &pairs);
-    for (oj, &(t, _, w)) in o.chunks_exact(c.n_embd).zip(&pairs) {
+    for (oj, &(t, _, w)) in o.chunks_exact(width).zip(&pairs) {
         for (yy, oo) in ys[t].iter_mut().zip(oj.iter()) { *yy += w * oo; }
     }
     ys
@@ -5385,6 +5427,10 @@ pub fn expert_rows(m: &Model, il: usize, hs: &[Vec<f32>], pairs: &[(usize, usize
 pub fn expert_rows_two_pass(m: &Model, il: usize, hs: &[Vec<f32>], pairs: &[(usize, usize, f32)]) -> Vec<f32> {
     let c = &m.cfg;
     if pairs.is_empty() { return vec![]; }
+    if experts_ungated(m, il) {
+        let xs: Vec<&[f32]> = pairs.iter().map(|&(t, ..)| hs[t].as_slice()).collect();
+        return ungated_rows(m, il, &xs, &pairs.iter().map(|&(_, e, _)| e).collect::<Vec<_>>());
+    }
     let t = |s: &str| m.w.layer(il, s).unwrap_or_else(|e| panic!("{e:#}"));
     let (gate, up, down) = (t("ffn_gate_exps.weight"), t("ffn_up_exps.weight"), t("ffn_down_exps.weight"));
     let (n, ff, k) = (c.n_expert, c.n_ff_exp, pairs.len());
