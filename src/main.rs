@@ -2902,7 +2902,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let t1 = Instant::now();
             let (cpu0, split0) = (r.cpu_secs(), r.split_secs());
             let cap = room(&engine, n_prompt, n);
-            let think_cap = engine.think_cap(prompt.trim_end().ends_with("<think>"), None, None, None, cap);
+            let think_cap = engine.think_cap(prompt.trim_end().ends_with(rusting_strata::chat::think_tags(&tok).0), None, None, None, cap);
             let (out, _) = decode(&mut r, &tok, engine.mtp() > 0, &mut engine.sampler(), logits, cap, think_cap, &mut |t| { print!("{t}"); std::io::stdout().flush()?; Ok(false) })?;
             let (pp, tg) = ((t1 - t0).as_secs_f64(), t1.elapsed().as_secs_f64());
             if out.len() == cap && cap < n { eprint!("\n(stopped: the context is full at {} tokens; raise --ctx)", engine.ctx); }
@@ -3384,14 +3384,15 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     },
                 };
                 let cap = room(&engine, ids.len(), n);
-                let think_cap = engine.think_cap(prompt.trim_end().ends_with("<think>"), None, None, None, cap);
+                let (think_tag, close_tag) = rusting_strata::chat::think_tags(&tok);
+                let think_cap = engine.think_cap(prompt.trim_end().ends_with(think_tag), None, None, None, cap);
                 smp.hist.clear();  // the penalties count this reply only, not the earlier turns
                 // The reasoning is dim on a terminal; it starts in the prompt when the template opens the block itself.
                 let dim = term::out();
                 if dim && think_cap.is_some_and(|c| c.0) { print!("\x1b[2m"); }
                 let (h0, t0) = (r.expert_summary(), Instant::now());
                 let (out, _) = decode(&mut r, &tok, engine.mtp() > 0, &mut smp, logits, cap, think_cap, &mut |t| {
-                    if dim { print!("{}", t.replace("<think>", "\x1b[2m<think>").replace("</think>", "</think>\x1b[0m")); } else { print!("{t}"); }
+                    if dim { print!("{}", t.replace(think_tag, &format!("\x1b[2m{think_tag}")).replace(close_tag, &format!("{close_tag}\x1b[0m"))); } else { print!("{t}"); }
                     std::io::stdout().flush()?;
                     Ok(false)
                 })?;
@@ -3404,7 +3405,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     _ => String::new(),
                 };
                 say!("decode: {:.1} tok/s, {} tok{hit}", out.len() as f64 / t0.elapsed().as_secs_f64().max(1e-9), out.len());
-                msgs.push(Msg::new("assistant", &answer(&tok.decode(&out)?)));
+                msgs.push(Msg::new("assistant", &answer(&tok.decode(&out)?, close_tag)));
             }
             r.finish()?;
         }
@@ -5099,6 +5100,8 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
     let mut fed = Vec::new();  // the tokens the GPU model took, for `keep_reply`
     let (mut in_think, budget, close) = think_cap.unwrap_or((false, 0, ThinkClose::Close));
     let (mut saw_close, mut tail) = (false, String::new());
+    // `<think>`/`</think>`, or Mistral's `[THINK]`/`[/THINK]` control tokens.
+    let (think_tag, close_tag) = rusting_strata::chat::think_tags(tok);
     // A dynamic temperature follows the think/answer phase even without a budget.
     let base_temp = smp.temp;
     // Restore the request/base temperature even if any error path returns from the body.
@@ -5119,8 +5122,8 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
                     tail.drain(..c);
                 }
                 let was = in_think;
-                if !in_think && tail.contains("<think>") { in_think = true; }
-                if in_think && tail.contains("</think>") { in_think = false; saw_close = true; }
+                if !in_think && tail.contains(think_tag) { in_think = true; }
+                if in_think && tail.contains(close_tag) { in_think = false; saw_close = true; }
                 if was != in_think { smp.temp = smp.phase_temp(in_think, base_temp); }
             }
             stop = emit(&s)?;
@@ -5200,16 +5203,17 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
         feed!();
         if budget > 0 && in_think && !saw_close && out.len() >= budget && out.len() < n
             // The wrap-up waits for a clean point: the text so far out (a whole character), no `</think>` half written.
-            && (close == ThinkClose::Close || (start == out.len() && !rusting_strata::chat::ends_in_partial_think_close(&tail))) {
+            && (close == ThinkClose::Close || (start == out.len() && !rusting_strata::chat::ends_in_partial(&tail, close_tag))) {
+            // `</think>\n\n` or the wrap-up sentence and `</think>\n\n`; Mistral: `[/THINK]` (id 35) or the sentence and it.
+            let close_text = rusting_strata::chat::think_close_text(close, close_tag, &tail);
             let close_ids = match close {
                 ThinkClose::Close => {
-                    let close_str = if tail.ends_with('\n') { "</think>\n\n" } else { "\n</think>\n\n" };
-                    let mut ids = tok.encode(close_str)?;
+                    let mut ids = tok.encode(&close_text)?;
                     ids.truncate(n - out.len());
                     ids
                 }
                 ThinkClose::WrapUp => {
-                    let ids = tok.encode(rusting_strata::chat::THINK_WRAP_UP)?;
+                    let ids = tok.encode(&close_text)?;
                     // No room to answer after it: the reply ends here, at the budget ("length"), as in the Python server.
                     if out.len() + ids.len() >= n { break 'outer; }
                     ids
@@ -5358,7 +5362,8 @@ fn template(g: &Gguf, e: &Engine) -> anyhow::Result<(Template, Option<Jinja>)> {
 /// the first turns thinking off ("off" for Qwen4, whose template names its levels that way, "none" elsewhere,
 /// which every model reads), the last its default or highest level. `names` is a Raon model's GGUF
 /// `raon1.reasoning_effort.names` (its steering levels), `None` for every other model. Families outside the three
-/// below reason at one level: "none" off, anything else their default.
+/// below reason at one level: "none" off, anything else their default. Mistral (NemoChonk) has no off: its levels are
+/// its own three, and "none" gets the lowest.
 fn effort_levels(arch: &str, tpl: Template, names: Option<&[String]>) -> Vec<String> {
     let lv = |v: &[&str]| v.iter().map(|&s| s.to_string()).collect::<Vec<_>>();
     match arch {
@@ -5368,7 +5373,11 @@ fn effort_levels(arch: &str, tpl: Template, names: Option<&[String]>) -> Vec<Str
         },
         rusting_strata::inkling2::ARCH | rusting_strata::inkling2::ARCH_RUNS => lv(&["none", "minimal", "low", "medium", "high", "xhigh"]),
         rusting_strata::kolibri::ARCH => lv(&["none", "low", "medium", "high"]),
-        _ => match tpl { Template::Qwen4 { .. } => lv(&["off", "low", "high", "xhigh"]), _ => lv(&["none", "high"]) },
+        _ => match tpl {
+            Template::Qwen4 { .. } => lv(&["off", "low", "high", "xhigh"]),
+            Template::Mistral { .. } => lv(&["low", "high", "max"]),
+            _ => lv(&["none", "high"]),
+        },
     }
 }
 
@@ -5394,7 +5403,7 @@ fn finish_openai_text(
     send_split(w, chunk, think.finish())
 }
 
-fn answer(s: &str) -> String { s.rsplit_once("</think>").map_or(s, |x| x.1).trim().to_string() }
+fn answer(s: &str, close_tag: &str) -> String { s.rsplit_once(close_tag).map_or(s, |x| x.1).trim().to_string() }
 
 /// A model `serve` has loaded.
 struct Loaded<'a> { r: Runner<'a>, tok: &'a Tokenizer, tpl: Template, jinja: Option<&'a Jinja>, name: String, path: PathBuf }
@@ -6214,9 +6223,10 @@ fn open_browser(url: &str) {
 /// One Messages API stream event.
 fn sse(w: &mut impl Write, v: serde_json::Value) -> anyhow::Result<()> { Ok(write!(w, "event: {}\ndata: {v}\n\n", v["type"].as_str().unwrap_or_default())?) }
 
-/// A whole reply split into (reasoning, answer) at `</think>`, as a streamed reply is split piece by piece.
-fn split_think(open: bool, text: &str) -> (String, String) {
-    let mut th = Think::new(open);
+/// A whole reply split into (reasoning, answer) at `</think>` (the close of `tags`), as a streamed reply is split
+/// piece by piece.
+fn split_think(open: bool, tags: (&'static str, &'static str), text: &str) -> (String, String) {
+    let mut th = Think::new(open).tagged(tags);
     let (mut r, mut a) = th.feed(text);
     let (r2, a2) = th.finish();
     r += &r2;
@@ -6238,7 +6248,7 @@ fn anthropic_content(reasoning: &str, text: &str, uses: Vec<serde_json::Value>) 
 struct AnthStream { think: Think, open: Option<bool>, next: usize }
 
 impl AnthStream {
-    fn new(think_open: bool) -> AnthStream { AnthStream { think: Think::new(think_open), open: None, next: 0 } }
+    fn new(think_open: bool, tags: (&'static str, &'static str)) -> AnthStream { AnthStream { think: Think::new(think_open).tagged(tags), open: None, next: 0 } }
     /// Sends what is safe to send of `t` (a `</think>` split over two pieces waits for the second).
     fn feed(&mut self, w: &mut impl Write, t: &str) -> anyhow::Result<()> {
         let p = self.think.feed(t);
@@ -6712,10 +6722,12 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let mut cached = 0;
             let mut k = 0;  // tokens decoded
             let mut hold = Hold::new(tools, req.stop);
-            if tpl == Template::MiniCpm5 { hold = hold.tagged(tpl.call_tag()); }
+            if matches!(tpl, Template::MiniCpm5 | Template::Mistral { .. }) { hold = hold.tagged(tpl.call_tag()); }
             let mut streamed = Vec::new();  // the tool-call arguments a stream has sent
             // A prompt that ends in an open think block makes the reply start with reasoning, up to `</think>`.
-            let think_open = prompt.trim_end().ends_with("<think>");
+            // Mistral's prompt never does: the model writes `[THINK]` itself, and `Think` finds it.
+            let tags = rusting_strata::chat::think_tags(tok);
+            let think_open = prompt.trim_end().ends_with(tags.0);
             let call_start = |text: &str| {
                 if tpl == Template::MiniCpm5 && (think_open || text.trim_start().starts_with("<think>")) {
                     text.find("</think>").map(|end| end + "</think>".len())
@@ -6723,9 +6735,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     Some(0)
                 }
             };
-            if think_open && let (Some(c), Some(close)) = (smp.limit.as_mut(), tok.token_id("</think>")) { c.after_think(close); }
-            let mut think = Think::new(think_open);
-            let mut blocks = AnthStream::new(think_open);  // a Messages API stream's content blocks
+            if think_open && let (Some(c), Some(close)) = (smp.limit.as_mut(), tok.token_id(tags.1)) { c.after_think(close); }
+            let mut think = Think::new(think_open).tagged(tags);
+            let mut blocks = AnthStream::new(think_open, tags);  // a Messages API stream's content blocks
             let sys_ids = tok.encode(&system)?;
             let n_system = sys_ids.len();
             let (mut t0, mut t1) = (Instant::now(), Instant::now());
@@ -6882,7 +6894,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     json!({"tool_calls": c})
                 } else {
                     // The text before the calls opens with the reasoning when the prompt ended in an open think block.
-                    let (r, a) = split_think(think_open, content);
+                    let (r, a) = split_think(think_open, tags, content);
                     let mut m = json!({"role": "assistant", "content": if a.is_empty() { None } else { Some(a) }, "tool_calls": c});
                     if !r.is_empty() { m["reasoning_content"] = r.into(); }
                     m
@@ -6894,7 +6906,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 let uses: Vec<_> = calls.iter().flat_map(|c| &c.1).enumerate().map(|(k, (f, a))| json!({"type": "tool_use", "id": format!("toolu_{i}_{k}"),
                     "name": f, "input": serde_json::from_str::<serde_json::Value>(a).unwrap_or(json!({}))})).collect();
                 if !req.stream {
-                    let (reasoning, text) = split_think(think_open, calls.as_ref().map_or(&hold.text, |c| &c.0));
+                    let (reasoning, text) = split_think(think_open, tags, calls.as_ref().map_or(&hold.text, |c| &c.0));
                     let content = anthropic_content(&reasoning, &text, uses);
                     return send(&mut w, "200 OK", json!({"id": format!("msg_{i}"), "type": "message", "role": "assistant", "model": name, "content": content,
                         "stop_reason": reason, "stop_sequence": null, "usage": usage, "timings": timings}));
@@ -6932,7 +6944,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 Ok(write!(w, "data: {last}\n\ndata: [DONE]\n\n")?)
             } else {
                 let message = match &calls { Some(c) => calls_json(c, false), None => {
-                    let (r, a) = split_think(think_open, &hold.text);
+                    let (r, a) = split_think(think_open, tags, &hold.text);
                     if r.is_empty() { json!({"role": "assistant", "content": a}) } else { json!({"role": "assistant", "content": a, "reasoning_content": r}) }
                 } };
                 send(&mut w, "200 OK", json!({"id": id, "object": "chat.completion", "created": created, "model": name,
@@ -6978,6 +6990,7 @@ fn qwen4_tool_stream_flushes_pending_text() {
 #[cfg(test)]
 mod messages_api_tests {
     use super::*;
+    const QWEN_TAGS: (&str, &str) = ("<think>", "</think>");
 
     /// The events a Messages API stream wrote, one line each.
     fn events(out: &[u8]) -> Vec<String> {
@@ -6998,7 +7011,7 @@ mod messages_api_tests {
 
     #[test]
     fn streamed_reasoning_is_a_thinking_block_before_the_text() {
-        let (mut out, mut b) = (Vec::new(), AnthStream::new(true));
+        let (mut out, mut b) = (Vec::new(), AnthStream::new(true, QWEN_TAGS));
         for p in ["Let me", " think.\n</th", "ink>\n\nThe answer", " is 4."] { b.feed(&mut out, p).unwrap(); }
         b.finish(&mut out, "").unwrap();
         assert_eq!(events(&out), ["start 0 thinking", r#"0 thinking "Let me""#, r#"0 thinking " think.\n""#, r#"0 signature_delta """#,
@@ -7012,7 +7025,7 @@ mod messages_api_tests {
 
     #[test]
     fn streamed_reply_without_think_block_is_one_text_block() {
-        let (mut out, mut b) = (Vec::new(), AnthStream::new(false));
+        let (mut out, mut b) = (Vec::new(), AnthStream::new(false, QWEN_TAGS));
         b.feed(&mut out, "Hi").unwrap();
         b.finish(&mut out, " there").unwrap();
         assert_eq!(events(&out), ["start 0 text", r#"0 text "Hi""#, r#"0 text " there""#, "stop 0"]);
@@ -7021,7 +7034,7 @@ mod messages_api_tests {
 
     #[test]
     fn reasoning_cut_off_by_max_tokens_still_stops_its_block() {
-        let (mut out, mut b) = (Vec::new(), AnthStream::new(true));
+        let (mut out, mut b) = (Vec::new(), AnthStream::new(true, QWEN_TAGS));
         b.feed(&mut out, "still thinking").unwrap();
         b.finish(&mut out, "").unwrap();
         assert_eq!(events(&out), ["start 0 thinking", r#"0 thinking "still thinking""#, r#"0 signature_delta """#, "stop 0"]);
@@ -7029,9 +7042,14 @@ mod messages_api_tests {
 
     #[test]
     fn whole_reply_puts_reasoning_in_a_thinking_block() {
-        let (r, a) = split_think(true, "Reasoning.\n</think>\n\n391");
+        let (r, a) = split_think(true, QWEN_TAGS, "Reasoning.\n</think>\n\n391");
         assert_eq!((r.as_str(), a.as_str()), ("Reasoning.", "391"));
-        assert_eq!(split_think(false, "no think block"), (String::new(), "no think block".to_string()));
+        assert_eq!(split_think(false, QWEN_TAGS, "no think block"), (String::new(), "no think block".to_string()));
+        // Mistral (NemoChonk): the prompt ends at `[/INST]`, the reply opens its own block.
+        let m = rusting_strata::chat::MISTRAL_THINK;
+        assert_eq!(split_think(false, m, "[THINK]Reasoning.[/THINK]391"), ("Reasoning.".to_string(), "391".to_string()));
+        assert_eq!(split_think(false, m, "[THINK]Reasoning.[TOOL_CALLS]f[ARGS]{}"), ("Reasoning.".to_string(), "[TOOL_CALLS]f[ARGS]{}".to_string()));
+        assert_eq!(answer(" [THINK]r[/THINK] 391 ", m.1), "391");
         let types = |c: Vec<serde_json::Value>| c.iter().map(|b| b["type"].as_str().unwrap().to_string()).collect::<Vec<_>>();
         assert_eq!(types(anthropic_content(&r, &a, vec![json!({"type": "tool_use"})])), ["thinking", "text", "tool_use"]);
         assert_eq!(types(anthropic_content("", "391", vec![])), ["text"]);
@@ -8372,6 +8390,7 @@ mod effort_levels_tests {
         let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(e("qwen4", Template::Qwen4 { effort: None }, None), ["off", "low", "high", "xhigh"]);
         assert_eq!(e("qwen3", Template::Json { reasoning: false, hybrid: true }, None), ["none", "high"]);
+        assert_eq!(e("nemochonk", Template::Mistral { effort: None }, None), ["low", "high", "max"]);
         for arch in ["gemma4", "glm5-next", "deepseek41", "hy_v4_flash", "gigachat4"] {
             assert_eq!(e(arch, Template::Xml, None), ["none", "high"], "{}", arch);
         }
