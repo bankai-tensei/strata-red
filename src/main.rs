@@ -2766,15 +2766,21 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let mut r = engine.runner(&m, &model)?;
             let feed: Vec<u32> = prompt.iter().chain(&cont[..cont.len() - 1]).copied().collect();
             let (mut argmax, mut top5) = (Vec::new(), Vec::new());
+            // STRATA_SCORE_LOGITS=FILE: also write every scored position's full logits there (f32 little-endian, one
+            // row of n_vocab per position), for parity checks against another engine.
+            let dump = std::env::var_os("STRATA_SCORE_LOGITS");
+            let mut dumped: Vec<u8> = Vec::new();
             let mut logits = r.prefill(&prompt)?;
             for i in prompt.len() - 1..feed.len() {
                 if i >= prompt.len() { logits = r.step(feed[i])?; }
+                if dump.is_some() { for v in &logits { dumped.extend(v.to_le_bytes()); } }
                 let lse = logits.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
                 let lse = lse + logits.iter().map(|x| (x - lse).exp()).sum::<f32>().ln();
                 argmax.push(ops::argmax(&logits));
                 top5.push(ops::top_k(&logits, 5).into_iter().map(|j| (j, logits[j] - lse)).collect::<Vec<_>>());
             }
             r.finish()?;
+            if let Some(p) = dump { std::fs::write(&p, &dumped).with_context(|| format!("writing {}", p.to_string_lossy()))?; }
             println!("{}", serde_json::json!({"argmax": argmax, "top5": top5}));
         }
         Cmd::Generate { model, prompt, n, image, video, mut engine } => {
