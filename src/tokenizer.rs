@@ -325,6 +325,29 @@ mod tests {
         assert_eq!(tok.encode_special("hi", false).unwrap(), tok.encode("hi").unwrap());
     }
 
+    /// A rendered NemoChonk prompt: one BOS, the markers as control tokens, user text as text. The budget close is
+    /// token 35 alone, the wrap-up its sentence then 35, and both decode back to their text.
+    #[test]
+    fn nemochonk_rendered_prompt_and_budget_close() {
+        use crate::chat::{Msg, Template, ThinkClose, think_close_text, think_tags, MISTRAL_THINK, THINK_WRAP_UP_SENTENCE};
+        let Some(tok) = nemochonk() else { return };
+        assert_eq!(think_tags(tok), MISTRAL_THINK);
+        let t = Template::Mistral { effort: None };
+        let p = t.render(&[Msg::new("system", "S"), Msg::new("user", "Hi")], &[], true, false, true);
+        let ids = tok.encode(&p).unwrap();
+        assert_eq!(ids.iter().filter(|&&i| i == 1).count(), 1);
+        assert_eq!(&ids[..2], &[1, 17]);
+        assert_eq!(*ids.last().unwrap(), 4);
+        assert!(ids.contains(&36) && ids.contains(&37) && ids.contains(&3));
+        assert_eq!(tok.decode(&ids).unwrap(), p);
+        assert_eq!(tok.encode(&think_close_text(ThinkClose::Close, "[/THINK]", "x")).unwrap(), vec![35]);
+        let wrap = think_close_text(ThinkClose::WrapUp, "[/THINK]", "x");
+        let ids = tok.encode(&wrap).unwrap();
+        assert_eq!(ids.iter().filter(|&&i| i == 35).count(), 1);
+        assert_eq!(*ids.last().unwrap(), 35);
+        assert_eq!(tok.decode(&ids[..ids.len() - 1]).unwrap(), THINK_WRAP_UP_SENTENCE);
+    }
+
     #[test]
     fn gpt2_byte_map_is_the_inverse() {
         assert_eq!(super::gpt2_byte('a'), Some(b'a'));
