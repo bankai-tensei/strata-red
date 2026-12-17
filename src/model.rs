@@ -8,6 +8,8 @@ use crate::cpu_moe::{self, Q8K};
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 mod delta_avx2;
+mod nemochonk;
+pub(crate) use nemochonk::relu2_clamped;
 use std::cell::OnceCell;
 use rayon::prelude::*;
 use crate::weights::{Tensor, Weights};
@@ -103,7 +105,7 @@ pub struct State {
 
 impl State {
     pub fn new(c: &ModelConfig) -> State {
-        let channels = c.ssm_d_inner + 2 * c.ssm_n_group * c.ssm_d_state;
+        let channels = c.ssm_channels();
         let layers = c.layers.iter()
             .map(|k| match k {
                 LayerKind::Delta => LayerState::Recurrent {
@@ -182,6 +184,7 @@ impl<'a> Model<'a> {
             return tokens.iter().map(|&t| { let l = self.step(st, t); done(1); l }).last().unwrap_or_default();
         }
         let chunk = std::env::var("STRATA_CPU_PREFILL_CHUNK").ok().and_then(|v| v.parse().ok()).filter(|&n: &usize| n > 0).unwrap_or(32);
+        if self.cfg.hc_static { return self.prefill_hcs(st, tokens, chunk, done); }
         if self.cfg.hc_n > 0 { return self.prefill_hc(st, tokens, chunk, done); }
         let mut last = Vec::new();
         for ts in tokens.chunks(chunk) {
@@ -688,6 +691,7 @@ impl<'a> Model<'a> {
     }
 
     pub fn step_embed_h(&self, st: &mut State, mut x: Vec<f32>, rope_pos: [i32; 4], token: u32) -> (Vec<f32>, Vec<f32>) {
+        if self.cfg.hc_static { return self.step_embed_hcs(st, x, rope_pos); }
         if self.cfg.hc_n > 0 { return self.step_embed_hc(st, x, rope_pos, token); }
         if self.cfg.mhc_streams > 0 { return self.step_embed_mhc(st, x, rope_pos); }
         let kv_pos = st.pos;
@@ -1387,7 +1391,7 @@ impl<'a> Model<'a> {
         let sinks = if c.attn_sinks { self.f(il, "attn_sinks.weight") } else { Default::default() };
         let (hd, nh, nkv) = (c.head_dim, c.n_head, c.n_head_kv);
         let qs = if c.q_gate { 2 * hd } else { hd };  // per-head row of attn_q: query, then the gate if any
-        let norms = if c.arch == "minicpm5_moe" { None } else { Some((self.f(il, "attn_q_norm.weight"), self.f(il, "attn_k_norm.weight"))) };
+        let norms = if !c.attn_qk_norm { None } else { Some((self.f(il, "attn_q_norm.weight"), self.f(il, "attn_k_norm.weight"))) };
         let mut q = vec![0f32; nh * hd];
         for i in 0..nh {
             let qh = &mut q[i * hd..(i + 1) * hd];
