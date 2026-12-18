@@ -9382,6 +9382,16 @@ extern "C" __global__ void ha_wait(const unsigned int* mb, const unsigned int* s
     __threadfence_system();
 }
 
+#if STRATA_HIP
+// `STRATA_KTIME` (profiling): one thread runs n dependent FMAs, so the stream is busy while the host queues a forward
+// behind it and the kernels then run back to back as in a graph replay.
+extern "C" __global__ void kt_spin(float* p, int n) {
+    float x = p[0];
+    for (int i = 0; i < n; i++) x = fmaf(x, 0.9999f, 0.0001f);
+    if (x == 12345.0f) p[0] = x;
+}
+#endif
+
 // ---- NemoChonk (Mistral, `ModelConfig::hc_static`): static hyper-connections, Gated DeltaProduct, DSA lightning
 // indexer, clamped relu^2 FFNs, latent MoE router. The CPU reference is `src/model/nemochonk.rs`; these follow its
 // arithmetic order where that is cheap. ----
@@ -9413,6 +9423,94 @@ extern "C" __global__ void nc_hc_write(float* r, const float* mix, const float* 
         rt[(size_t)a * n] = acc + w[a] * uu;
     }
 }
+
+#if STRATA_HIP
+// rms_norm's quantizing path for one row read at xr (block 512 or 1024: the extra warps add zeros to the sum) (here shared memory): o = x * sc * w and its int8 row
+// q with scales qd, the same arithmetic in the same order, so the bits match rms_norm_q on the same row.
+__device__ __forceinline__ void nc_norm_q_row(const float* xr, const float* w, float* o, signed char* q, float* qd, int n, float eps) {
+    float s = 0.0f;
+    if (threadIdx.x < 256) {
+        int i = threadIdx.x;
+        for (; i + 768 < n; i += 1024) {
+            float a = xr[i], b = xr[i + 256], c = xr[i + 512], d = xr[i + 768];
+            s += a * a; s += b * b; s += c * c; s += d * d;
+        }
+        for (; i < n; i += 256) s += xr[i] * xr[i];
+    }
+    float sc = 1.0f / sqrtf(block_sum(s) / (float)n + eps);
+    for (int i0 = 0; i0 < n; i0 += blockDim.x * 8) {
+        int i = i0 + threadIdx.x * 8;
+        unsigned m = __ballot_sync(0xffffffff, i < n);
+        if (i >= n) continue;
+        float4 a = *(const float4*)(xr + i), c = *(const float4*)(xr + i + 4);
+        float4 wa = *(const float4*)(w + i), wc = *(const float4*)(w + i + 4);
+        a = make_float4(a.x * sc * wa.x, a.y * sc * wa.y, a.z * sc * wa.z, a.w * sc * wa.w);
+        c = make_float4(c.x * sc * wc.x, c.y * sc * wc.y, c.z * sc * wc.z, c.w * sc * wc.w);
+        *(float4*)(o + i) = a; *(float4*)(o + i + 4) = c;
+        quant8(a, c, i, q, qd, m);
+    }
+}
+
+// NemoChonk's stream write, read and RMSNorm in one launch: grid = tokens, block 1024, sets * n * 4 bytes of shared
+// memory (sets = 1 + (rw1 != 0)), n <= 4 * 1024. With mix: first the static write (nc_hc_write's arithmetic, its
+// stored values used below). Then for each set s: the read with weights rw[s] (nc_hc_read's sum) and rms_norm_q's
+// quantizing path into o[s] and its int8 rows q[s] (rows n apart). Also z[t zn, (t + 1) zn) = 0 (nc_zero) when z is
+// given. The bits match the separate launches. A thread's (up to 4) elements load together before any is used.
+extern "C" __global__ void __launch_bounds__(1024) nc_hc_rwn(float* r, int n, int hc, const float* mix, const float* ww, const float* u, const float* u2,
+        const float* rw0, const float* g0, float* o0, signed char* q0, const float* rw1, const float* g1, float* o1, signed char* q1,
+        float eps, float* z, int zn) {
+    extern __shared__ float sr[];
+    int t = blockIdx.x;
+    float* rt = r + (size_t)t * hc * n;
+    float v[4][4], uu[4];
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+        int i = threadIdx.x + k * blockDim.x;
+        if (i >= n) continue;
+#pragma unroll
+        for (int c = 0; c < 4; c++) if (c < hc) v[k][c] = rt[(size_t)c * n + i];
+        if (mix) {
+            uu[k] = u[(size_t)t * n + i];
+            if (u2) uu[k] += u2[(size_t)t * n + i];
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+        int i = threadIdx.x + k * blockDim.x;
+        if (i >= n) continue;
+        if (mix) {
+            float old[4];
+#pragma unroll
+            for (int c = 0; c < 4; c++) old[c] = v[k][c];
+#pragma unroll
+            for (int a = 0; a < 4; a++) {
+                if (a >= hc) continue;
+                float acc = 0.0f;
+#pragma unroll
+                for (int b = 0; b < 4; b++) if (b < hc) acc += mix[a * hc + b] * old[b];
+                float x = acc + ww[a] * uu[k];
+                rt[(size_t)a * n + i] = x;
+                v[k][a] = x;
+            }
+        }
+        float s = 0.0f;
+#pragma unroll
+        for (int c = 0; c < 4; c++) if (c < hc) s += rw0[c] * v[k][c];
+        sr[i] = s;
+        if (rw1) {
+            float s1 = 0.0f;
+#pragma unroll
+            for (int c = 0; c < 4; c++) if (c < hc) s1 += rw1[c] * v[k][c];
+            sr[n + i] = s1;
+        }
+    }
+    if (z) for (int i = threadIdx.x; i < zn; i += blockDim.x) z[(size_t)t * zn + i] = 0.0f;
+    __syncthreads();
+    int nt = gridDim.x;
+    nc_norm_q_row(sr, g0, o0 + (size_t)t * n, q0 + (size_t)t * n, (float*)(q0 + (size_t)nt * n) + t * (n / 32), n, eps);
+    if (rw1) nc_norm_q_row(sr + n, g1, o1 + (size_t)t * n, q1 + (size_t)t * n, (float*)(q1 + (size_t)nt * n) + t * (n / 32), n, eps);
+}
+#endif
 
 // relu(c tanh(x / c))^2 (`relu2_clamped`); c = 0 is plain relu^2.
 __device__ __forceinline__ float nc_relu2c(float x, float c) {

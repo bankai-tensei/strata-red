@@ -864,6 +864,17 @@ pub trait Backend: Send {
     fn nc_hc_read(&self, _r: u64, _w: u64, _out: u64, _n: usize, _hc: usize, _nt: usize) -> anyhow::Result<()> {
         anyhow::bail!("{}: NemoChonk kernels are not implemented", self.name())
     }
+    /// Single-token quantized GEMVs of the loaded model run one row a warp instead of the rows-per-warp rule (HIP; a
+    /// no-op elsewhere). NemoChonk on gfx1201: 14.4 -> 13.7 ms of GPU time a token.
+    fn set_gemv_one_row(&self, _on: bool) {}
+    /// NemoChonk's stream write (`nc_hc_write`, when `write` = Some((mix, w, u, u2))), then for one or two sets
+    /// (read weights, gamma, out, int8 rows; set1[0] = 0 for none) `nc_hc_read` and `rms_norm_q` with strides n, and
+    /// `nc_zero(z, zn, nt)` when z != 0, in one launch with the same bits. Ok(false): not available, nothing launched.
+    #[allow(clippy::too_many_arguments)]
+    fn nc_hc_rwn(&self, _r: u64, _n: usize, _hc: usize, _write: Option<[u64; 4]>, _set0: [u64; 4], _set1: [u64; 4], _z: (u64, usize), _nt: usize,
+                 _eps: f32) -> anyhow::Result<bool> {
+        Ok(false)
+    }
     /// r_i = sum_j mix[i][j] r_j + w_i (u + u2) per element, u2 = 0 for none (the static write).
     fn nc_hc_write(&self, _r: u64, _mix: u64, _w: u64, _u: u64, _u2: u64, _n: usize, _hc: usize, _nt: usize) -> anyhow::Result<()> {
         anyhow::bail!("{}: NemoChonk kernels are not implemented", self.name())

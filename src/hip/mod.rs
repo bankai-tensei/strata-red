@@ -32,6 +32,31 @@ static TRACE: LazyLock<bool> = LazyLock::new(|| std::env::var_os("STRATA_HIP_TRA
 static KPROF: LazyLock<bool> = LazyLock::new(|| std::env::var_os("STRATA_KPROF").is_some());
 static KPROF_T: Mutex<std::collections::BTreeMap<String, (f64, u64)>> = Mutex::new(std::collections::BTreeMap::new());
 
+/// `STRATA_KTIME=1`: GPU time of each kernel kind in the forwards `Backend::graph` would record (decode steps), from
+/// timing events between launches. Graphs are off; each forward is queued behind a ~30 ms `kt_spin` so its kernels run
+/// back to back as in a replay, and a timing event follows every launch. A row's time is its kernel plus the gap
+/// before it (the event's own packet included). Printed every `STRATA_KTIME_EVERY` (256) forwards, then reset.
+static KTIME: LazyLock<bool> = LazyLock::new(|| std::env::var("STRATA_KTIME").is_ok_and(|v| v == "1"));
+/// `STRATA_NC_FUSE=0`: NemoChonk's stream writes, reads and RMSNorms run as separate launches (`nc_hc_rwn` off).
+fn nc_fuse_on() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| !std::env::var("STRATA_NC_FUSE").is_ok_and(|v| v == "0"));
+    *ON
+}
+
+/// `STRATA_GTIME=1`: GPU time of each graph replay (events around the launch; the host waits for it), printed every
+/// 256 replays with the mean.
+static GTIME: LazyLock<bool> = LazyLock::new(|| std::env::var("STRATA_GTIME").is_ok_and(|v| v == "1"));
+thread_local! { static GT: std::cell::RefCell<(Vec<ffi::Event>, f64, u64, f64)> = const { std::cell::RefCell::new((Vec::new(), 0.0, 0, 0.0)) }; }
+struct KtWin {
+    evs: Vec<ffi::Event>, keys: Vec<String>, used: usize, open: bool, scratch: Option<Buf>,
+    acc: std::collections::HashMap<String, (f64, u64)>, fwd: u64, sum_ms: f64, enq_ms: f64, launches: u64, late: u64,
+}
+thread_local! {
+    static KT: std::cell::RefCell<KtWin> = std::cell::RefCell::new(KtWin {
+        evs: Vec::new(), keys: Vec::new(), used: 0, open: false, scratch: None,
+        acc: Default::default(), fwd: 0, sum_ms: 0.0, enq_ms: 0.0, launches: 0, late: 0 });
+}
+
 static KBENCH: LazyLock<bool> = LazyLock::new(|| std::env::var_os("STRATA_KBENCH").is_some());
 static KBENCH_T: Mutex<std::collections::BTreeMap<String, (f64, u64, u64)>> = Mutex::new(std::collections::BTreeMap::new());
 thread_local! { static KBENCH_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
@@ -126,6 +151,8 @@ pub struct Gpu {
     /// every forward runs its ops directly. Per device, so one card's out-of-memory does not cost the others their
     /// graphs.
     graph_failed: std::sync::atomic::AtomicBool,
+    /// `Backend::set_gemv_one_row`: single-token GEMVs of this model run one row a warp.
+    gemv_one_row: std::sync::atomic::AtomicBool,
     /// Rope frequency tables, `base` and `n_rot` to the device buffer that holds them.
     fr: Mutex<(HashMap<(u32, usize), Buf>, Vec<(f32, usize)>)>,
     /// Pinned staging for large `htod`, used as a ring: the copy returns before its DMA, so the host fills the next
@@ -610,7 +637,7 @@ impl Gpu {
             .filter(|b| b.set_stream(stream).is_ok());
         if blas.is_some() { crate::say!("hipblas: prefill GEMMs run on GemmEx (fp16 in, f32 compute)"); }
         Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), module, fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), sub, sms, mla_wmma, idx_wmma, am: am_buf, qsel,
-                 graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging), blas, att_kv: Default::default(), att_q: Default::default(), att_s: Default::default(), att_inv: Default::default(), blas_w: Default::default(), blas_x: Default::default(), blas_y: Default::default(), blas_idx: Default::default(), moe_plan: Default::default(),
+                 graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), gemv_one_row: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging), blas, att_kv: Default::default(), att_q: Default::default(), att_s: Default::default(), att_inv: Default::default(), blas_w: Default::default(), blas_x: Default::default(), blas_y: Default::default(), blas_idx: Default::default(), moe_plan: Default::default(),
                  q8: Mutex::new((q8, None)), q8_gate: Mutex::new((q8_gate, None)), moe_grp })
     }
 
@@ -638,6 +665,7 @@ impl Gpu {
                               c.shared_mem_bytes, self.stream, params.as_mut_ptr(), std::ptr::null_mut())
         };
         if r != ffi::HIP_SUCCESS { bail!("{}: {}", name, self.hip.err(r)) }
+        if *KTIME { self.kt_mark(name, &c)?; }
         if *KBENCH && (name.starts_with("gemv") || name.starts_with("moe_gemv")) && !self.capturing() {
             let key = format!("{} g{}x{}x{} b{}", name, c.grid_dim.0, c.grid_dim.1, c.grid_dim.2, c.block_dim.0);
             let bytes = KBENCH_BYTES.with(|c| c.replace(0));
@@ -669,6 +697,121 @@ impl Gpu {
             self.hip.check(unsafe { (self.hip.stream_sync)(self.stream) }, &format!("kernel {name} failed"))?;
         }
         Ok(())
+    }
+
+    /// `STRATA_GTIME`: replay `exec` between two timing events and wait for it.
+    fn gt_replay(&self, exec: ffi::GraphExec) -> anyhow::Result<()> {
+        GT.with(|g| {
+            let mut g = g.borrow_mut();
+            while g.0.len() < 2 {
+                let mut ev: ffi::Event = std::ptr::null_mut();
+                self.hip.check(unsafe { (self.hip.event_create)(&mut ev, 0) }, "hipEventCreate")?;
+                g.0.push(ev);
+            }
+            let t = std::time::Instant::now();
+            self.hip.check(unsafe { (self.hip.event_record)(g.0[0], self.stream) }, "hipEventRecord")?;
+            self.hip.check(unsafe { (self.hip.graph_launch)(exec, self.stream) }, "hipGraphLaunch")?;
+            self.hip.check(unsafe { (self.hip.event_record)(g.0[1], self.stream) }, "hipEventRecord")?;
+            self.hip.check(unsafe { (self.hip.event_sync)(g.0[1]) }, "hipEventSynchronize")?;
+            let wall = t.elapsed().as_secs_f64() * 1e3;
+            let mut ms = 0.0f32;
+            self.hip.check(unsafe { (self.hip.event_elapsed)(&mut ms, g.0[0], g.0[1]) }, "hipEventElapsedTime")?;
+            g.1 += ms as f64;
+            g.2 += 1;
+            g.3 += wall;
+            if g.2 == 256 {
+                crate::say!("gtime: 256 graph replays: {:.3} ms GPU each ({:.3} ms from launch to done on the host)", g.1 / 256.0, g.3 / 256.0);
+                g.1 = 0.0; g.2 = 0; g.3 = 0.0;
+            }
+            Ok(())
+        })
+    }
+
+    /// `STRATA_KTIME`: a timing event after the launch of `name`, inside an open forward window.
+    fn kt_mark(&self, name: &str, c: &LaunchConfig) -> anyhow::Result<()> {
+        KT.with(|k| {
+            let mut k = k.borrow_mut();
+            if !k.open { return Ok(()) }
+            let i = k.used;
+            if i == k.evs.len() {
+                let mut ev: ffi::Event = std::ptr::null_mut();
+                self.hip.check(unsafe { (self.hip.event_create)(&mut ev, 0) }, "hipEventCreate")?;
+                k.evs.push(ev);
+                k.keys.push(String::new());
+            }
+            k.keys[i] = format!("{name} g{}x{}x{} b{}", c.grid_dim.0, c.grid_dim.1, c.grid_dim.2, c.block_dim.0);
+            k.used += 1;
+            self.hip.check(unsafe { (self.hip.event_record)(k.evs[i], self.stream) }, "hipEventRecord")
+        })
+    }
+
+    /// `STRATA_KTIME`: run forward `f` behind a spin kernel with a timing event after each launch, and add each
+    /// launch's time to its kernel kind.
+    fn kt_window(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        self.wait()?;
+        let sp = KT.with(|k| k.borrow().scratch.as_ref().map(|b| b.addr()));
+        let sp = match sp { Some(a) => a, None => {
+            let b = self.alloc(256)?;
+            self.hip.check(unsafe { (self.hip.memset_async)(b.addr() as *mut c_void, 0, 256, self.stream) }, "hipMemsetAsync")?;
+            let a = b.addr();
+            KT.with(|k| k.borrow_mut().scratch = Some(b));
+            a
+        } };
+        let n: i32 = std::env::var("STRATA_KTIME_SPIN").ok().and_then(|v| v.parse().ok()).unwrap_or(4_000_000);
+        // Events 0 and 1 bracket the spin; the forward's launches follow.
+        KT.with(|k| { let mut k = k.borrow_mut(); k.open = true; k.used = 0; });
+        self.kt_mark("start", &cfg((0, 0), 0, 0))?;
+        launch!(self, "kt_spin", cfg((1, 1), 1, 0), sp, n);
+        let t = std::time::Instant::now();
+        let r = f();
+        let enq = t.elapsed().as_secs_f64() * 1e3;
+        KT.with(|k| k.borrow_mut().open = false);
+        r?;
+        KT.with(|k| -> anyhow::Result<()> {
+            let mut k = k.borrow_mut();
+            let u = k.used;
+            if u < 3 { return Ok(()) }
+            self.hip.check(unsafe { (self.hip.event_sync)(k.evs[u - 1]) }, "hipEventSynchronize")?;
+            let (mut tot, mut spin) = (0.0f32, 0.0f32);
+            self.hip.check(unsafe { (self.hip.event_elapsed)(&mut spin, k.evs[0], k.evs[1]) }, "hipEventElapsedTime")?;
+            self.hip.check(unsafe { (self.hip.event_elapsed)(&mut tot, k.evs[1], k.evs[u - 1]) }, "hipEventElapsedTime")?;
+            // The host queued the forward slower than the spin ran: gaps there are host time, not the GPU's.
+            if enq as f32 > spin { k.late += 1; }
+            for i in 2..u {
+                let mut ms = 0.0f32;
+                self.hip.check(unsafe { (self.hip.event_elapsed)(&mut ms, k.evs[i - 1], k.evs[i]) }, "hipEventElapsedTime")?;
+                let key = k.keys[i].clone();
+                let e = k.acc.entry(key).or_insert((0.0, 0));
+                e.0 += ms as f64;
+                e.1 += 1;
+            }
+            k.fwd += 1;
+            k.sum_ms += tot as f64;
+            k.enq_ms += enq;
+            k.launches += (u - 2) as u64;
+            let every: u64 = std::env::var("STRATA_KTIME_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(256);
+            if k.fwd >= every {
+                let mut v: Vec<_> = k.acc.iter().map(|(n, &(ms, c))| (n.clone(), ms, c)).collect();
+                v.sort_by(|a, b| b.1.total_cmp(&a.1));
+                let f = k.fwd as f64;
+                crate::say!("ktime: {} forwards: {:.3} ms GPU and {:.1} launches a forward (host queued them in {:.2} ms; {} forwards queued slower than they ran)",
+                    k.fwd, k.sum_ms / f, k.launches as f64 / f, k.enq_ms / f, k.late);
+                // By kernel name (all shapes), then the top shapes.
+                let mut by: std::collections::HashMap<&str, (f64, u64)> = Default::default();
+                for (n, ms, c) in &v { let e = by.entry(n.split(' ').next().unwrap_or("")).or_insert((0.0, 0)); e.0 += ms; e.1 += c; }
+                let mut bv: Vec<_> = by.into_iter().collect();
+                bv.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+                for (n, (ms, c)) in &bv {
+                    crate::say!("ktime: {:<28} {:>8.3} ms/fwd {:>7.1} launches/fwd {:>7.2} us each {:>5.1}%", n, ms / f, *c as f64 / f,
+                        ms * 1e3 / *c as f64, 100.0 * ms / k.sum_ms);
+                }
+                for (n, ms, c) in v.iter().take(40) {
+                    crate::say!("ktime shape: {:<60} {:>8.3} ms/fwd {:>6.1}/fwd {:>7.2} us", n, ms / f, *c as f64 / f, ms * 1e3 / *c as f64);
+                }
+                k.acc.clear(); k.fwd = 0; k.sum_ms = 0.0; k.enq_ms = 0.0; k.launches = 0; k.late = 0;
+            }
+            Ok(())
+        })
     }
 
     fn wait(&self) -> anyhow::Result<()> {
@@ -804,7 +947,12 @@ impl Gpu {
     /// MoE (k > 1): the k experts' rows count together for the blocks-per-CU rule. Qwen4 moe8 on gfx1201, µs at rpw
     /// 2/4/16 (256 threads): gate/up 512x2048 Q4_K 22.5/10.8/28.4 (Vulkan 14), down 2048x512 Q6_K 14.9/30.1/15.7 and
     /// Q5_K 15.9/15.7/17.2 (Vulkan 15, 17). The down shape (cols <= 512) is fastest at 2, not where the rule lands.
-    fn rpw(&self, rows: usize, cols: usize, k: usize) -> usize { Self::rpw_on(rows, cols, k, self.n_cu()) }
+    fn rpw(&self, rows: usize, cols: usize, k: usize) -> usize {
+        // A model that asked for one row a warp (NemoChonk) gets it unless an rpw variable is set.
+        if k == 1 && self.gemv_one_row.load(std::sync::atomic::Ordering::Relaxed)
+            && std::env::var_os("STRATA_RPW").is_none() && std::env::var_os("STRATA_RPW_DENSE").is_none() { return 1 }
+        Self::rpw_on(rows, cols, k, self.n_cu())
+    }
 
     /// `rpw` for a card of `n_cu` CUs, so the rule can be tested without a device.
     fn rpw_on(rows: usize, cols: usize, k: usize, n_cu: usize) -> usize {
@@ -1447,7 +1595,7 @@ fn drm_free(total: usize, bus: Option<&str>) -> Option<usize> {
 /// plus the kernels `kernels.cu` compiles only under `STRATA_HIP`.
 fn kernel_names() -> Vec<String> {
     let mut v = crate::cuda::kernel_names_with(false, true);
-    v.extend(["mla_attn_wmma", "nc_attn_gather_wmma", "idx_score_wmma", "mla_qpack", "swiglu_q2", "hc_up_mix_q8_0", "qsa_sel_hist", "qsa_sel_count", "qsa_sel_write", "rms_norm_streams_q8", "dense_prefetch", "qsa_pool_rows", "rope_neox_rows", "qsa_score_rows", "qsa_select_rows", "moe_group", "moe_gemv_grp_q4_k", "gemvn_sk_q8_0"].map(String::from));
+    v.extend(["mla_attn_wmma", "nc_attn_gather_wmma", "idx_score_wmma", "mla_qpack", "swiglu_q2", "hc_up_mix_q8_0", "qsa_sel_hist", "qsa_sel_count", "qsa_sel_write", "rms_norm_streams_q8", "dense_prefetch", "qsa_pool_rows", "rope_neox_rows", "qsa_score_rows", "qsa_select_rows", "moe_group", "moe_gemv_grp_q4_k", "gemvn_sk_q8_0", "kt_spin", "nc_hc_rwn"].map(String::from));
     v
 }
 
@@ -1749,8 +1897,10 @@ impl Backend for Gpu {
     fn graph(&self, key: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
         use std::sync::atomic::Ordering;
         self.use_dev();
+        if *KTIME { return self.kt_window(f) }
         if *NO_GRAPH || *KPROF || *SYNC_EACH || self.graph_failed.load(Ordering::Relaxed) { return f() }
         if let Some(g) = self.graphs.lock().unwrap().get(&key) {
+            if *GTIME { return self.gt_replay(g.exec) }
             let r = unsafe { (self.hip.graph_launch)(g.exec, self.stream) };
             return self.hip.check(r, "hipGraphLaunch");
         }
@@ -2592,6 +2742,18 @@ impl Backend for Gpu {
         anyhow::ensure!(hc <= 4, "nc_hc_write: {hc} streams");
         launch!(self, "nc_hc_write", cfg((n.div_ceil(256) as u32, nt as u32), 256, 0), r, mix, w, u, u2, n as i32, hc as i32);
         Ok(())
+    }
+
+    fn set_gemv_one_row(&self, on: bool) { self.gemv_one_row.store(on, std::sync::atomic::Ordering::Relaxed); }
+
+    fn nc_hc_rwn(&self, r: u64, n: usize, hc: usize, write: Option<[u64; 4]>, set0: [u64; 4], set1: [u64; 4], z: (u64, usize), nt: usize,
+                 eps: f32) -> anyhow::Result<bool> {
+        let sets = if set1[0] != 0 { 2 } else { 1 };
+        if crate::cuda::llama_numerics() || n % 32 != 0 || n > 4096 || hc > 4 || sets * n * 4 > self.max_smem || !nc_fuse_on() { return Ok(false) }
+        let [mix, w, u, u2] = write.unwrap_or([0; 4]);
+        launch!(self, "nc_hc_rwn", cfg((nt as u32, 1), 1024, (sets * n * 4) as u32), r, n as i32, hc as i32, mix, w, u, u2,
+                set0[0], set0[1], set0[2], set0[3], set1[0], set1[1], set1[2], set1[3], eps, z.0, z.1 as i32);
+        Ok(true)
     }
 
     fn nc_relu2(&self, x: u64, n: usize, c: f32) -> anyhow::Result<()> {
