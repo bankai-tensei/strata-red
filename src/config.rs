@@ -714,4 +714,7 @@ impl ModelConfig {
     }
     /// DeltaNet value head size (0 without DeltaNet layers).
     pub fn ssm_dv(&self) -> usize { self.ssm_d_inner / self.ssm_dt_rank.max(1) }
+    /// Width of a routed expert's input and output: the latent space of a latent MoE, else n_embd (the CPU worker's
+    /// mailbox rows).
+    pub fn moe_io(&self) -> usize { if self.moe_latent > 0 { self.moe_latent } else { self.n_embd } }
 }

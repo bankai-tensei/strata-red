@@ -111,7 +111,7 @@ impl CpuWorker {
     /// Mailboxes cover layers up to the largest of `moe_layers`. Safety: `m` must outlive the worker (it is joined on drop).
     pub fn new(m: &Model, gpu: &dyn Backend, moe_layers: Vec<usize>) -> anyhow::Result<CpuWorker> {
         let c = &m.cfg;
-        let layout = Mailbox::new(c.n_expert_used, c.n_embd);
+        let layout = Mailbox::new(c.n_expert_used, c.moe_io());
         let len = layout.stride * moe_layers.iter().max().map_or(0, |&il| il + 1);
         let (mem, host) = gpu.host_mailbox(len)?;
         let (host, dev) = (host as usize, mem.addr());
@@ -120,7 +120,7 @@ impl CpuWorker {
         let (stop, busy_ns) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
         let (st, bn) = (stop.clone(), busy_ns.clone());
         let mp = m as *const Model as usize;
-        let lay = Mailbox::new(c.n_expert_used, c.n_embd);
+        let lay = Mailbox::new(c.n_expert_used, c.moe_io());
         let layers = moe_layers.clone();
         // STRATA_TEST_WORKER_DELAY=ms: answer some requests (layer and seq picked by a hash) that much later, as a
         // worker reading experts from a cold drive would (tests the combines that give up).
@@ -149,8 +149,8 @@ impl CpuWorker {
             let mut multi_scratch = crate::cpu_moe::MultiExpertScratch::new();
             let mut route_words = Vec::new();
             let mut selected = Vec::new();
-            let mut hidden_words = vec![0; m.cfg.n_embd];
-            let mut hidden = vec![0.0; m.cfg.n_embd];
+            let mut hidden_words = vec![0; m.cfg.moe_io()];
+            let mut hidden = vec![0.0; m.cfg.moe_io()];
             let mut multi_hs: Vec<Vec<f32>> = Vec::with_capacity(TMAX);
             let mut multi_sels: Vec<Vec<(usize, f32)>> = Vec::with_capacity(TMAX);
             let mut multi_rows: Vec<usize> = Vec::with_capacity(TMAX);

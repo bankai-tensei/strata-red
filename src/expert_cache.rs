@@ -13,6 +13,13 @@ const LONG_KEEP: f32 = 0.999;
 
 pub const MATS: [&str; 3] = ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"];
 
+/// Matrix `i` of `MATS` of layer `il`, None for the gate of a layer whose experts have none (NemoChonk's up -> clamped
+/// relu^2 -> down, `cpu_moe::experts_ungated`). Such a layer's slots hold up and down; its gate `Mat` is empty.
+pub fn expert_mat<'m>(m: &'m Model, il: usize, i: usize) -> anyhow::Result<Option<crate::weights::Tensor<'m>>> {
+    if i == 0 && crate::cpu_moe::experts_ungated(m, il) { return Ok(None) }
+    m.w.layer(il, MATS[i]).map(Some)
+}
+
 #[derive(Clone, Copy)]
 pub struct Mat { pub ty: GgmlType, pub rows: usize, pub cols: usize, pub off: usize, pub bytes: usize }
 
@@ -35,8 +42,9 @@ fn place_in(layers: &mut [Option<LayerExperts>], pools: &mut [Pool], n_expert: u
     let lx = layers[il].as_mut().unwrap();
     let mats = lx.mats;
     let pool = &mut pools[lx.pool];
-    for (name, mat) in MATS.iter().zip(&mats) {
-        let t = m.w.layer(il, name)?.expert(e, n_expert);
+    for (i, mat) in mats.iter().enumerate() {
+        let Some(t) = expert_mat(m, il, i)? else { continue };
+        let t = t.expert(e, n_expert);
         let o = slot * pool.slot_bytes + mat.off;
         debug_assert_eq!(t.data.len(), mat.bytes);
         gpu.htod(t.data, &pool.buf, o)?;
@@ -222,6 +230,7 @@ fn map_experts(m: &Model, gpu: &dyn Backend, layers: &[Option<(usize, [Mat; 3])>
     for (il, l) in layers.iter().enumerate() {
         let Some((_, mats)) = l else { continue };
         for (i, name) in MATS.iter().enumerate() {
+            if mats[i].bytes == 0 && crate::cpu_moe::experts_ungated(m, il) { continue }
             let Ok(w) = m.w.layer(il, name) else {
                 give_back();
                 crate::say!("expert pages: layer {il} has no {name} tensor to read in place, the experts go to device memory (STRATA_MAP_EXPERTS)");
@@ -278,8 +287,9 @@ impl ExpertCache {
             if !c.is_moe_layer(il) || !range.contains(&il) { layers.push(None); continue; }
             let mut off = 0;
             let mut mats = [Mat { ty: GgmlType::F32, rows: 0, cols: 0, off: 0, bytes: 0 }; 3];
-            for (i, name) in MATS.iter().enumerate() {
-                let t = m.w.layer(il, name)?.expert(0, n);
+            for i in 0..MATS.len() {
+                let Some(t) = expert_mat(m, il, i)? else { mats[i].off = off; continue };
+                let t = t.expert(0, n);
                 mats[i] = Mat { ty: t.ty, rows: t.rows, cols: t.cols, off, bytes: t.data.len() };
                 off = (off + t.data.len()).next_multiple_of(16);  // GEMV kernels read 8-byte words
             }
@@ -365,7 +375,7 @@ impl ExpertCache {
         let pre = crate::weights::Prefetch::start();
         let mut rs = Vec::new();
         for &i in &order {
-            for name in MATS { let t = m.w.layer(i / n, name)?.expert(i % n, n); rs.push((t.data.as_ptr() as usize, t.data.len())); }
+            for j in 0..MATS.len() { if let Some(t) = expert_mat(m, i / n, j)? { let t = t.expert(i % n, n); rs.push((t.data.as_ptr() as usize, t.data.len())); } }
         }
         pre.send(rs);
         // The hottest two thirds leave the page cache once on the card (`drop_cached`): loading a model larger than
