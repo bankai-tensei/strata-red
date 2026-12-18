@@ -1610,7 +1610,7 @@ impl<'a> GpuModel<'a> {
         let (slots, step_buf) = (gpu.zeros::<i32>(TMAX * ke)?, gpu.zeros::<i32>(2 * TMAX)?);
         let rope_buf = gpu.zeros::<i32>(2 * TMAX)?;
         let gpu_mrope = gpu.zeros::<i32>(8)?;
-        let pf_min = chunk.min(ctx);
+        let pf_min = if c.hc_static { nemochonk::pf_chunk(chunk).min(ctx) } else { chunk.min(ctx) };
         let pf_slab_rest = prefill::Scratch::slab_bytes(m, pf_min);
         let auto_cap = auto.map_or(ctx, |(_, cap)| if cap == 0 { ctx } else { cap.min(ctx) });
         let qsa_rows = auto_cap.max(pf_min).next_multiple_of(64);
@@ -1716,8 +1716,9 @@ impl<'a> GpuModel<'a> {
                 Err(e) => crate::say!("--chunk dynamic: no single {} MB block for the expert arena ({e:#}); the prefill buffer gets its own VRAM", arena_bytes >> 20),
             }
         }
-        // NemoChonk prompts run TMAX tokens a forward (`step_all`): no chunked prefill buffer.
-        let pf = if chunk > 0 && !lora_host && !c.hc_static {
+        // NemoChonk has its own chunk layout (`nemochonk::pf_lay`); `STRATA_NC_PREFILL=0` leaves its prompts to
+        // `step_all` (TMAX tokens a forward).
+        let pf = if chunk > 0 && !lora_host && (!c.hc_static || nemochonk::pf_on()) {
             match &pf_arena {
                 Some(a) => {
                     let base = (a.addr() + a.len() as u64 - pf_slab_rest as u64) & !15;

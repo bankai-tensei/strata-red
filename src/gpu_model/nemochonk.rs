@@ -10,7 +10,9 @@
 //! kernels with the per-row state addresses in `row_tab` (the DSA key caches in its second section).
 
 use super::*;
+use crate::backend::GEMM_BM;
 use crate::config::{FfnKind, RouterBias};
+use crate::expert_cache::MATS;
 
 /// Offsets of the per-block hyper-connection coefficients in `NcLayer::hc` (floats; slots for up to 4 streams).
 const HC_AR: usize = 0;
@@ -345,5 +347,360 @@ impl GpuModel<'_> {
             }
         }
         Ok(0)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Chunked prefill. A prompt chunk of up to `Scratch::chunk` tokens runs block by block over all its rows:
+// - projections are GEMMs over the chunk (`gemm_dense`);
+// - the conv and the DeltaProduct scan run the chunk in one launch each (`conv_seq`, `nc_deltaprod` with t = rows);
+// - attention: rows that see at most top_k cells (or every row when the indexer is off) take the causal prefill
+//   kernel; the rest select their cells TMAX rows at a time and attend with the decode kernel, as `step_all` does;
+// - the MoE is grouped by expert: resident experts first, then the missed ones staged into `Scratch::staging` a group
+//   at a time, every expert's rows in one grouped GEMM (up, clamped relu^2, down at the latent width), then the
+//   weighted combine, the routed norm and the latent up projection.
+// No CPU expert worker: a chunk streams the missed experts over the link once, which pays off from a few hundred
+// tokens up (`short` and the chunk come from `calibrate`).
+
+/// Float offsets of the NemoChonk prefill slab (each region `chunk` rows). The mixer and FFN regions alias.
+pub(super) struct PfLay {
+    pub(super) xs: usize, r: usize, h: usize, s: usize, rl: usize, hl: usize, wts: usize, ids: usize, slots: usize, wh: usize,
+    xrow: usize, inv: usize, steps: usize,
+    mix: usize,
+    // DeltaProduct
+    qkv: usize, y: usize, z: usize, beta: usize, alpha: usize, o: usize,
+    // attention and indexer
+    q: usize, k: usize, v: usize, att: usize, nik: usize, nqn: usize, niq: usize, niw: usize,
+    // FFN
+    up: usize, y1: usize, ge: usize, ye: usize, yl: usize, yn: usize, y2: usize,
+    pub(super) total: usize,
+}
+
+/// Largest per-expert row count of the routed up projection (n_ff_exp), over the MoE layers.
+fn ffe_max(m: &Model) -> usize { rows_max(m, "ffn_up_exps.weight") / m.cfg.n_expert.max(1) }
+
+pub(super) fn pf_lay(m: &Model, chunk: usize) -> PfLay {
+    let c = &m.cfg;
+    let (ne, hcn, k, lat) = (c.n_embd, c.hc_n.max(1), c.n_expert_used.max(1), c.moe_latent.max(1));
+    let ch = c.ssm_channels();
+    let (nv, di_ssm, ns) = (c.ssm_dt_rank.max(1), c.ssm_d_inner, c.ssm_steps.max(1));
+    let (nh, hd, kvn) = (c.n_head, c.head_dim, (0..c.n_layer).map(|il| c.n_head_kv_at(il)).max().unwrap_or(1).max(1) * c.head_dim);
+    let (di, dn) = (c.idx_head_dim.max(1), c.idx_n_head.max(1));
+    let ffd = rows_max(m, "ffn_up.weight").max(rows_max(m, "ffn_up_shexp.weight")).max(1);
+    let ffe = ffe_max(m).max(1);
+    let mut at = 0usize;
+    // Each region rounded to 64 floats (256 B) so every row block starts aligned.
+    let mut take = |w: usize| { let o = at; at += (w * chunk).next_multiple_of(64); o };
+    let (xs, r, h, s) = (take(hcn * ne), take(ne), take(ne), take(ne));
+    let (rl, hl, wts, ids, slots, wh, xrow, inv) = (take(c.n_expert.max(1)), take(lat), take(k), take(k), take(k), take(k), take(k), take(k));
+    let steps = take(2);
+    let mix = take(ne);
+    let base = at;
+    let mut at = base;
+    let mut take = |w: usize| { let o = at; at += (w * chunk).next_multiple_of(64); o };
+    let (qkv, y, z, beta, alpha, o) = (take(ch), take(ch), take(di_ssm), take(ns * nv), take(nv), take(di_ssm));
+    let end_delta = at;
+    let mut at = base;
+    let mut take = |w: usize| { let o = at; at += (w * chunk).next_multiple_of(64); o };
+    let (q, kk, v, att, nik, nqn, niq, niw) = (take(nh * hd), take(kvn), take(kvn), take(nh * hd), take(di), take(ne), take(dn * di), take(dn));
+    let end_attn = at;
+    let mut at = base;
+    let mut take = |w: usize| { let o = at; at += (w * chunk).next_multiple_of(64); o };
+    let (up, y1, ge, ye, yl, yn, y2) = (take(ffd), take(ne), take(k * ffe), take(k * lat), take(lat), take(lat), take(ne));
+    let total = at.max(end_delta).max(end_attn);
+    PfLay { xs, r, h, s, rl, hl, wts, ids, slots, wh, xrow, inv, steps, mix, qkv, y, z, beta, alpha, o, q, k: kk, v, att, nik, nqn, niq, niw,
+            up, y1, ge, ye, yl, yn, y2, total }
+}
+
+/// The chunk the NemoChonk prefill buffer is planned for: `STRATA_NC_CHUNK`, else the load's chunk capped at 2048 (the
+/// routed expert rows, chunk * k * n_ff_exp floats, are the largest region: 335 MB at 2048).
+pub(super) fn pf_chunk(chunk: usize) -> usize {
+    std::env::var("STRATA_NC_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&v| v > 0).unwrap_or(chunk.min(2048))
+}
+
+/// `STRATA_NC_PF_ATTN=decode`: prefill attention through the decode kernel only (see `prefill_chunk_nc`).
+fn pf_attn_decode() -> bool { std::env::var("STRATA_NC_PF_ATTN").is_ok_and(|v| v == "decode") }
+
+/// `STRATA_NC_PREFILL=0`: no prefill buffer, prompts run TMAX tokens a forward (`step_all`) as before.
+pub(super) fn pf_on() -> bool { !std::env::var("STRATA_NC_PREFILL").is_ok_and(|v| v == "0") }
+
+impl GpuModel<'_> {
+    /// One prompt chunk of the current slot through every NemoChonk block (see above). Leaves the last row's streams in
+    /// row 0 of `x` and moves the position.
+    pub(super) fn prefill_chunk_nc(&mut self, toks: &[u32]) -> anyhow::Result<()> {
+        let c = &self.m.cfg;
+        let t = toks.len();
+        let pf = self.pf.as_ref().context("NemoChonk prefill without its buffer")?;
+        ensure!(t > 0 && t <= pf.chunk, "NemoChonk prefill: {t} tokens into a buffer of {}", pf.chunk);
+        ensure!(!self.windowed(self.cur) && self.rows.is_empty() && self.rope_offset == 0, "NemoChonk prefill: sliding K/V windows, row batches and offset positions are not supported");
+        let (ne, hcn, eps, k, lat) = (c.n_embd, c.hc_n, c.eps, c.n_expert_used, c.moe_latent);
+        let d = hcn * ne;
+        let lay = pf_lay(self.m, pf.chunk);
+        let base = pf.slab.addr();
+        let at = |o: usize| base + 4 * o as u64;
+        let g = &self.gpu;
+        let pos0 = self.pos;
+
+        // Embeddings, one copy a stream, and the rows' positions ([kv row, 0] a row: both the `step[0] + t` and the
+        // `step[2 t]` kernels read them).
+        {
+            use rayon::prelude::*;
+            let m = self.m;
+            let mut e = vec![0f32; t * d];
+            e.par_chunks_mut(d).zip(toks.par_iter()).for_each(|(o, &tk)| {
+                let (first, rest) = o.split_at_mut(ne);
+                m.embed_into(tk, first);
+                for h in rest.chunks_mut(ne) { h.copy_from_slice(first); }
+            });
+            g.put(&e, &pf.slab, lay.xs)?;
+            let steps: Vec<i32> = (0..t).flat_map(|r| [self.kv_row(pos0 + r) as i32, 0]).collect();
+            g.put(&steps, &pf.slab, lay.steps)?;
+        }
+        let steps = at(lay.steps);
+        let step_at = |r: usize| steps + 8 * r as u64;
+        let x = at(lay.xs);
+        let tm = self.tmax().min(TMAX).max(1);
+        let mut routed: Vec<(usize, Vec<i32>)> = Vec::new();
+
+        for il in self.first..self.first + self.layers.len() {
+            let l = &self.layers[il - self.first];
+            let nc = l.nc.as_ref().context("NemoChonk prefill: a block without its NemoChonk part")?;
+            let co = nc.hc.addr();
+            let hc_at = |o: usize| co + 4 * o as u64;
+
+            g.nc_hc_read(x, hc_at(HC_AR), at(lay.r), ne, hcn, t)?;
+            g.rms_norm(at(lay.r), ne, nc.attn_norm.ptr, at(lay.h), ne, ne, t, eps)?;
+
+            // The MoE's shortcut read, router and latent down projection, before the mixer changes the streams.
+            if let (Ffn::Moe { router, .. }, NcFfn::Moe { pre, latent_down, .. }) = (&l.ffn, &nc.ffn) {
+                g.nc_hc_read(x, hc_at(HC_MR), at(lay.r), ne, hcn, t)?;
+                g.rms_norm(at(lay.r), ne, pre.ptr, at(lay.s), ne, ne, t, eps)?;
+                g.gemm_dense(router, t, at(lay.s), ne, at(lay.rl), c.n_expert, 0)?;
+                g.gemm_dense(latent_down, t, at(lay.s), ne, at(lay.hl), lat, 0)?;
+            }
+
+            let h = at(lay.h);
+            match &l.mixer {
+                Mixer::Delta { qkv, gate, beta, alpha, dt_bias, a, conv_w, norm, out, conv, s, .. } => {
+                    let (dk, nk, nv, dv, steps_n) = (c.ssm_d_state, c.ssm_n_group, c.ssm_dt_rank, c.ssm_dv(), c.ssm_steps.max(1));
+                    let ch = c.ssm_channels();
+                    let (kw, vw) = nc.delta_kv.as_ref().unwrap();
+                    let qkvb = at(lay.qkv);
+                    g.gemm_dense(qkv, t, h, ne, qkvb, ch, 0)?;
+                    g.gemm_dense(kw, t, h, ne, qkvb + (4 * nk * dk) as u64, ch, 0)?;
+                    g.gemm_dense(vw, t, h, ne, qkvb + (4 * (1 + steps_n) * nk * dk) as u64, ch, 0)?;
+                    g.gemm_dense(gate, t, h, ne, at(lay.z), c.ssm_d_inner, 0)?;
+                    g.gemm_dense(beta, t, h, ne, at(lay.beta), steps_n * nv, 0)?;
+                    g.gemm_dense(alpha, t, h, ne, at(lay.alpha), nv, 0)?;
+                    g.conv_seq(qkvb, conv[self.cur].addr(), conv_w.ptr, at(lay.y), ch, c.ssm_conv, t, 0, 0)?;
+                    let scale = 1.0 / (dk as f32).sqrt();
+                    g.nc_deltaprod(at(lay.y), s[self.cur].addr(), at(lay.beta), at(lay.alpha), dt_bias.ptr, a.ptr, at(lay.o),
+                                   nk, nv, dk, dv, steps_n, scale, c.ssm_l2_eps, t, ch, 0, 1)?;
+                    g.nc_norm_gate(at(lay.o), norm.ptr, at(lay.z), dv, t * nv, nc.norm_heads, eps, 0)?;
+                    g.gemm_dense(out, t, at(lay.o), c.ssm_d_inner, at(lay.mix), ne, 0)?;
+                }
+                Mixer::Attn { q, k: wk, v: wv, o, kc, vc, .. } => {
+                    let (hd, nh, nkv) = (c.head_dim, c.n_head, c.n_head_kv_at(il).max(1));
+                    let kvn = nkv * hd;
+                    let (qb, kb, vb, att) = (at(lay.q), at(lay.k), at(lay.v), at(lay.att));
+                    g.gemm_dense(q, t, h, ne, qb, nh * hd, 0)?;
+                    g.gemm_dense(wk, t, h, ne, kb, kvn, 0)?;
+                    g.gemm_dense(wv, t, h, ne, vb, kvn, 0)?;
+                    let (kca, vca) = (kc[self.cur].addr(), vc[self.cur].addr());
+                    g.kv_store(kb, vb, kca, vca, kvn, t, steps, hd)?;
+                    let scale = 1.0 / (hd as f32).sqrt();
+                    // Rows whose position + 1 is at most top_k see every cell: no selection (the indexer keys are still
+                    // stored for the rows after them).
+                    let dense_rows = match &nc.dsa {
+                        Some(dsa) => {
+                            let (di, dn, top) = (c.idx_head_dim, c.idx_n_head, c.idx_top_k);
+                            let ik = dsa.ik[self.cur].addr();
+                            g.gemm_dense(&dsa.k, t, h, ne, at(lay.nik), di, 0)?;
+                            g.nc_dsa_key(at(lay.nik), dsa.kn_w.ptr, dsa.kn_b.ptr, ik, steps, di, t, c.ln_eps, 0)?;
+                            let dense = top.saturating_sub(pos0).min(t);
+                            if dense < t {
+                                // Only rows past top_k select (their query side of the indexer).
+                                g.nc_layer_norm(h, ne, dsa.qn_w.ptr, dsa.qn_b.ptr, at(lay.nqn), ne, ne, t, c.ln_eps)?;
+                                g.gemm_dense(&dsa.qb, t, at(lay.nqn), ne, at(lay.niq), dn * di, 0)?;
+                                g.gemm_dense(&dsa.proj, t, h, ne, at(lay.niw), dn, 0)?;
+                            }
+                            dense
+                        }
+                        None => t,
+                    };
+                    // The dense rows take the causal prefill kernel (f16 tiles), unless STRATA_NC_PF_ATTN=decode: then every
+                    // row runs the decode kernel TMAX rows at a time, as `step_all` does (fp32, for parity checks).
+                    let flash = if pf_attn_decode() { 0 } else { dense_rows };
+                    if flash > 0 {
+                        g.attn_prefill_m_at(qb, kca, vca, 0, att, steps, flash, nh, nkv, hd, scale, 0, 0, 0, 0, pos0)?;
+                    }
+                    let p = |n: &str| self.bufs[n].addr();
+                    let mut r0 = flash;
+                    while r0 < t {
+                        let n = (t - r0).min(tm);
+                        let st = step_at(r0);
+                        let (sel, sst) = match &nc.dsa {
+                            Some(dsa) if r0 + n > dense_rows => {
+                                let (di, dn, top) = (c.idx_head_dim, c.idx_n_head, c.idx_top_k);
+                                let wsc = 1.0 / ((di * dn) as f32).sqrt();
+                                g.nc_dsa_score(at(lay.niq) + (4 * r0 * dn * di) as u64, at(lay.niw) + (4 * r0 * dn) as u64, dsa.ik[self.cur].addr(),
+                                               p("ncsc"), st, dn, wsc, self.ctx, top, n, self.ctx, 0)?;
+                                g.nc_dsa_select(p("ncsc"), p("ncsel"), p("ncheap"), st, self.ctx, top, 1 + top, n, false)?;
+                                (p("ncsel"), 1 + top)
+                            }
+                            _ => (0, 0),
+                        };
+                        g.attn_decode_q(qb + (4 * r0 * nh * hd) as u64, kca, vca, 0, att + (4 * r0 * nh * hd) as u64, p("attp"), st, nh, nkv, hd, scale,
+                                        super::gq_min(pos0 + r0, n), n, 0, sel, sst, 0, 0)?;
+                        r0 += n;
+                    }
+                    g.gemm_dense(o, t, att, nh * hd, at(lay.mix), ne, 0)?;
+                }
+            }
+            g.nc_hc_write(x, hc_at(HC_AM), hc_at(HC_AW), at(lay.mix), 0, ne, hcn, t)?;
+
+            let Some(fnorm) = &nc.ffn_norm else { continue };
+            g.nc_hc_read(x, hc_at(HC_FR), at(lay.r), ne, hcn, t)?;
+            g.rms_norm(at(lay.r), ne, fnorm.ptr, h, ne, ne, t, eps)?;
+            let clamp = c.relu2_clamp;
+            // up -> clamped relu^2 -> down of every row into `y`.
+            let relu2 = |up: &GpuTensor, down: &GpuTensor, y: u64| -> anyhow::Result<()> {
+                g.gemm_dense(up, t, h, ne, at(lay.up), up.rows, 0)?;
+                g.nc_relu2(at(lay.up), t * up.rows, clamp)?;
+                g.gemm_dense(down, t, at(lay.up), up.rows, y, ne, 0)
+            };
+            match &nc.ffn {
+                NcFfn::None => unreachable!(),
+                NcFfn::Dense { up, down } => {
+                    relu2(up, down, at(lay.y1))?;
+                    g.nc_hc_write(x, hc_at(HC_FM), hc_at(HC_FW), at(lay.y1), 0, ne, hcn, t)?;
+                }
+                NcFfn::Moe { latent_up, routed_norm, shared, .. } => {
+                    if let Some((su, sd)) = shared { relu2(su, sd, at(lay.y1))?; }
+                    let bias = match &l.ffn { Ffn::Moe { bias, .. } => bias.as_ref().map_or(0, |b| b.ptr), _ => 0 };
+                    let space = match c.router_bias { RouterBias::None => 0, RouterBias::Score => 1, RouterBias::Logit => 2 };
+                    let table = self.cache.as_ref().unwrap().layer(il).context("NemoChonk: a MoE block without its expert cache")?.table_dev.addr();
+                    g.nc_moe_route(at(lay.rl), c.n_expert, k, c.expert_weights_scale, table, at(lay.ids), at(lay.wts), at(lay.slots),
+                                   at(lay.wh), at(lay.hl), 0, lat, 0, steps, t, 0, 0, 0, bias, space)?;
+                    routed.push((il, self.moe_chunk_nc(il, t, &lay)?));
+                    let g = &self.gpu;
+                    g.rms_norm(at(lay.yl), lat, routed_norm.ptr, at(lay.yn), lat, lat, t, eps)?;
+                    g.gemm_dense(latent_up, t, at(lay.yn), lat, at(lay.y2), ne, 0)?;
+                    g.nc_hc_write(x, hc_at(HC_FM), hc_at(HC_FW), at(lay.y2), if shared.is_some() { at(lay.y1) } else { 0 }, ne, hcn, t)?;
+                }
+            }
+            self.gpu.kick()?;
+        }
+        let cache = self.cache.as_mut().unwrap();
+        for (il, ids) in &routed { cache.record_prompt(*il, ids); }
+        // Row 0 of `x` gets the last row's streams (the head and the next decode step read it).
+        let pf = self.pf.as_ref().unwrap();
+        self.gpu.dtod(&pf.slab, 4 * (lay.xs + (t - 1) * d), &self.x, 0, 4 * d)?;
+        self.pos += t;
+        Ok(())
+    }
+
+    /// The routed experts of block `il` over `t` rows: ids and weights from `nc_moe_route` (in the slab), the experts'
+    /// rows grouped and run as grouped GEMMs, the weighted sum into `yl` (latent width).
+    fn moe_chunk_nc(&self, il: usize, t: usize, lay: &PfLay) -> anyhow::Result<Vec<i32>> {
+        let c = &self.m.cfg;
+        let (k, lat, ne_x) = (c.n_expert_used, c.moe_latent, c.n_expert);
+        let pf = self.pf.as_ref().unwrap();
+        let base = pf.slab.addr();
+        let at = |o: usize| base + 4 * o as u64;
+        let g = &self.gpu;
+        let ids = g.get::<i32>(&pf.slab, lay.ids, t * k)?;
+        if let Some(&bad) = ids.iter().find(|&&e| e < 0 || e as usize >= ne_x) {
+            bail!("NemoChonk prefill: router gave expert id {bad} at layer {il}, chunk of {t} tokens from position {}", self.pos);
+        }
+        let cache = self.cache.as_ref().unwrap();
+        let lx = cache.layer(il).unwrap();
+        let [_, mu, md] = &lx.mats;
+        let [_, (wu, su), (wd, sd)] = cache.mat_addrs(lx);
+        let mut count = vec![0usize; ne_x];
+        for &e in &ids { count[e as usize] += 1; }
+        // Resident experts first (in id order), then the missed ones (in id order): each staged group's rows are one
+        // contiguous range.
+        let used: Vec<usize> = (0..ne_x).filter(|&e| count[e] > 0).collect();
+        let (res, missed): (Vec<usize>, Vec<usize>) = used.iter().partition(|&&e| cache.slot(il, e) >= 0);
+        let mut start = vec![0usize; ne_x];
+        let mut acc = 0;
+        for &e in res.iter().chain(&missed) { start[e] = acc; acc += count[e]; }
+        let (mut xrow, mut inv) = (vec![0i32; t * k], vec![0i32; t * k]);
+        let mut fill = start.clone();
+        for (i, &e) in ids.iter().enumerate() {
+            let p = &mut fill[e as usize];
+            xrow[*p] = (i / k) as i32;
+            inv[i] = *p as i32;
+            *p += 1;
+        }
+        g.put(&xrow, &pf.slab, lay.xrow)?;
+        g.put(&inv, &pf.slab, lay.inv)?;
+        let ffe = mu.rows;
+        let (ub, db) = (mu.bytes, md.bytes);
+        // Experts a staging group holds: the whole staging buffer, up matrices then down matrices.
+        let per = pf.staging.len() / (ub + db).max(1);
+        ensure!(per > 0 || missed.is_empty(), "NemoChonk prefill: no staging room for one expert");
+        let sp = pf.staging.addr();
+        // Groups: (experts with their up / down addresses, first row, end row).
+        let mut groups: Vec<(Vec<(usize, u64, u64)>, usize, usize)> = Vec::new();
+        if !res.is_empty() {
+            let v: Vec<_> = res.iter().map(|&e| { let s = cache.slot(il, e) as usize; (e, wu + (s * su) as u64, wd + (s * sd) as u64) }).collect();
+            let (lo, hi) = (start[res[0]], start[*res.last().unwrap()] + count[*res.last().unwrap()]);
+            groups.push((v, lo, hi));
+        }
+        let n_res_groups = groups.len();
+        for grp in missed.chunks(per.max(1)) {
+            let v: Vec<_> = grp.iter().enumerate().map(|(i, &e)| (e, sp + (i * ub) as u64, sp + (per * ub + i * db) as u64)).collect();
+            let (lo, hi) = (start[grp[0]], start[*grp.last().unwrap()] + count[*grp.last().unwrap()]);
+            groups.push((v, lo, hi));
+        }
+        // Tile lists: per group its up tiles (positions from 0, x rows through xrow) and its down tiles (positions
+        // from the group's first row).
+        let mut tiles: Vec<u64> = Vec::new();
+        let mut spans = Vec::new();
+        for (v, lo, _) in &groups {
+            let push = |tiles: &mut Vec<u64>, mi: usize, from: usize| {
+                let s0 = tiles.len() / 2;
+                for &(e, wup, wdn) in v {
+                    let w = if mi == 1 { wup } else { wdn };
+                    let (a, b) = (start[e], start[e] + count[e]);
+                    for m0 in (a..b).step_by(GEMM_BM) {
+                        tiles.extend([w, (m0 - from) as u64 | ((GEMM_BM.min(b - m0) as u64) << 32)]);
+                    }
+                }
+                (s0, tiles.len() / 2 - s0)
+            };
+            let u = push(&mut tiles, 1, 0);
+            let dn = push(&mut tiles, 2, *lo);
+            spans.push((u, dn));
+        }
+        ensure!(8 * tiles.len() <= pf.tiles.len(), "NemoChonk prefill: tile list overflow ({} tiles)", tiles.len() / 2);
+        g.put(&tiles, &pf.tiles, 0)?;
+        let tp = |s: usize| pf.tiles.addr() + 16 * s as u64;
+        let (ge, ye, xr) = (at(lay.ge), at(lay.ye), at(lay.xrow));
+        let w_up = self.m.w.layer(il, MATS[1])?;
+        let w_dn = self.m.w.layer(il, MATS[2])?;
+        for (gi, ((v, lo, hi), ((us, un), (ds, dn)))) in groups.iter().zip(&spans).enumerate() {
+            if gi >= n_res_groups {
+                // Stage the group: runs of consecutive ids are contiguous in the weights. The copies queue on the
+                // stream after the GEMMs of the group before, so one staging buffer serves every group.
+                let mut i = 0;
+                for run in v.chunk_by(|a, b| b.0 == a.0 + 1) {
+                    let (e0, n) = (run[0].0, run.len());
+                    g.htod(&w_up.data[e0 * ub..(e0 + n) * ub], &pf.staging, i * ub)?;
+                    g.htod(&w_dn.data[e0 * db..(e0 + n) * db], &pf.staging, per * ub + i * db)?;
+                    i += n;
+                }
+            }
+            let rows = hi - lo;
+            g.gemm_grouped(mu.ty, mu.rows, mu.cols, tp(*us), &tiles[2 * us..2 * (us + un)], at(lay.hl), lat, t, xr, ge, ffe, 0)?;
+            g.nc_relu2(ge + (4 * lo * ffe) as u64, rows * ffe, c.relu2_clamp)?;
+            g.gemm_grouped(md.ty, md.rows, md.cols, tp(*ds), &tiles[2 * ds..2 * (ds + dn)], ge + (4 * lo * ffe) as u64, ffe, rows, 0,
+                           ye + (4 * lo * lat) as u64, lat, 0)?;
+        }
+        g.nc_zero(at(lay.yl), lat, t)?;
+        g.moe_combine_seq(at(lay.yl), ye, at(lay.wts), at(lay.inv), k, 0, 0, lat, t)?;
+        Ok(ids)
     }
 }
