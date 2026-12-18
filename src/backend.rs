@@ -843,6 +843,65 @@ pub trait Backend: Send {
     fn minicpm5_moe_route(&self, _p: u64, _bias: u64, _n: usize, _k: usize, _extra_scale: f32, _table: u64, _ids: u64, _wts: u64, _slots: u64, _wh: u64, _h: u64, _mb: u64, _nh: usize, _h_off: usize, _step: u64, _t: usize, _pid: u64, _hid: u64, _hmin: i32) -> anyhow::Result<()> {
         anyhow::bail!("{}: MiniCPM5 routing is not implemented", self.name())
     }
+    // ---- NemoChonk (`ModelConfig::hc_static`, `gpu_model::nemochonk`); the kernels are the `nc_*` ones in kernels.cu.
+    /// out[t] = sum_s w[s] r[t][s] over `hc` streams of n (the static hyper-connection read, before its norm).
+    fn nc_hc_read(&self, _r: u64, _w: u64, _out: u64, _n: usize, _hc: usize, _nt: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: NemoChonk kernels are not implemented", self.name())
+    }
+    /// r_i = sum_j mix[i][j] r_j + w_i (u + u2) per element, u2 = 0 for none (the static write).
+    fn nc_hc_write(&self, _r: u64, _mix: u64, _w: u64, _u: u64, _u2: u64, _n: usize, _hc: usize, _nt: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: NemoChonk kernels are not implemented", self.name())
+    }
+    /// x = relu(c tanh(x / c))^2 in place over n values.
+    fn nc_relu2(&self, _x: u64, _n: usize, _c: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: NemoChonk kernels are not implemented", self.name())
+    }
+    /// `nc_relu2` over `rows` rows of n, also quantized into xq for the down GEMV; returns xq (0: use the floats).
+    fn nc_relu2_q(&self, _x: u64, _n: usize, _rows: usize, _c: f32, _xq: u64) -> anyhow::Result<u64> {
+        anyhow::bail!("{}: NemoChonk kernels are not implemented", self.name())
+    }
+    /// x = 0 over `rows` rows of n.
+    fn nc_zero(&self, _x: u64, _n: usize, _rows: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: NemoChonk kernels are not implemented", self.name())
+    }
+    /// Gated DeltaProduct over `t` tokens of one state (`tab` = 0), or one token for each of `rows` states in the pointer
+    /// table `tab` (state of row r at tab[2r + 1]). See `nc_deltaprod` in kernels.cu.
+    fn nc_deltaprod(&self, _y: u64, _s: u64, _beta: u64, _alpha: u64, _dtb: u64, _a: u64, _o: u64, _nk: usize, _nv: usize, _dk: usize, _dv: usize,
+                    _p: usize, _scale: f32, _l2eps: f32, _t: usize, _ych: usize, _tab: u64, _rows: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: NemoChonk kernels are not implemented", self.name())
+    }
+    /// o_h = rmsnorm(o_h * silu(z_h)) * w[(h % wh) n ..] over `heads` heads of n; also quantized into xq (returns it, 0 none).
+    fn nc_norm_gate(&self, _o: u64, _w: u64, _z: u64, _n: usize, _heads: usize, _wh: usize, _eps: f32, _xq: u64) -> anyhow::Result<u64> {
+        anyhow::bail!("{}: NemoChonk kernels are not implemented", self.name())
+    }
+    /// LayerNorm with bias of `rows` rows of n.
+    fn nc_layer_norm(&self, _x: u64, _xs: usize, _w: u64, _b: u64, _out: u64, _os: usize, _n: usize, _rows: usize, _eps: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: NemoChonk kernels are not implemented", self.name())
+    }
+    /// The DSA indexer key (LayerNorm of the raw rows of d) of `rows` tokens at their positions in the key cache `ik`
+    /// (positions step[0] + t), or with `tab` one row a slot (position step[2r], cache tab[2r]).
+    fn nc_dsa_key(&self, _raw: u64, _w: u64, _b: u64, _ik: u64, _step: u64, _d: usize, _rows: usize, _eps: f32, _tab: u64) -> anyhow::Result<()> {
+        anyhow::bail!("{}: NemoChonk kernels are not implemented", self.name())
+    }
+    /// Lightning-indexer scores of every visible cell of `rows` query rows (rows that see more than `top` cells; `cells`:
+    /// the most cells a row sees, for the grid).
+    fn nc_dsa_score(&self, _iq: u64, _iw: u64, _ik: u64, _score: u64, _step: u64, _nh: usize, _wsc: f32, _nbs: usize, _top: usize, _rows: usize,
+                    _cells: usize, _tab: u64) -> anyhow::Result<()> {
+        anyhow::bail!("{}: NemoChonk kernels are not implemented", self.name())
+    }
+    /// The top `top` cells of each score row as `sel` rows ([count, cells...], -1 dense), ties as libstdc++'s partial_sort.
+    fn nc_dsa_select(&self, _score: u64, _sel: u64, _heap: u64, _step: u64, _nbs: usize, _top: usize, _sst: usize, _rows: usize, _tab: bool) -> anyhow::Result<()> {
+        anyhow::bail!("{}: NemoChonk kernels are not implemented", self.name())
+    }
+    /// `moe_route` with the NemoChonk router: sigmoid gate, selection bias in score (space 1) or logit (2) space.
+    fn nc_moe_route(&self, _p: u64, _n: usize, _k: usize, _extra_scale: f32, _table: u64, _ids: u64, _wts: u64, _slots: u64, _wh: u64, _h: u64, _mb: u64,
+                    _nh: usize, _h_off: usize, _step: u64, _t: usize, _pid: u64, _hid: u64, _hmin: i32, _bias: u64, _space: i32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: NemoChonk kernels are not implemented", self.name())
+    }
+    /// `kv_store` of one token a row: row t at position step[2t] of the caches at kvt[2t] (K) and kvt[2t + 1] (V).
+    fn nc_kv_store_rows(&self, _k: u64, _v: u64, _kvt: u64, _n: usize, _step: u64, _hd: usize, _rows: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: NemoChonk kernels are not implemented", self.name())
+    }
     /// Multiply an attention output by the sigmoid of a separate, equally sized gate.
     fn sigmoid_mul(&self, _x: u64, _gate: u64, _n: usize) -> anyhow::Result<()> {
         anyhow::bail!("{}: MiniCPM5 attention gate is not implemented", self.name())

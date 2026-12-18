@@ -9275,3 +9275,399 @@ extern "C" __global__ void ha_wait(const unsigned int* mb, const unsigned int* s
     }
     __threadfence_system();
 }
+
+// ---- NemoChonk (Mistral, `ModelConfig::hc_static`): static hyper-connections, Gated DeltaProduct, DSA lightning
+// indexer, clamped relu^2 FFNs, latent MoE router. The CPU reference is `src/model/nemochonk.rs`; these follow its
+// arithmetic order where that is cheap. ----
+
+// grid = (ceil(n / 256), tokens), block 256: out[t][i] = sum_s w[s] r[t][s n + i], the static read of `hc` streams
+// (rows of hc * n per token, stream-major) before its RMSNorm. The file stores w already activated.
+extern "C" __global__ void nc_hc_read(const float* r, const float* w, float* out, int n, int hc) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (i >= n) return;
+    const float* rt = r + (size_t)t * hc * n + i;
+    float s = 0.0f;
+    for (int c = 0; c < hc; c++) s += w[c] * rt[(size_t)c * n];
+    out[(size_t)t * n + i] = s;
+}
+
+// grid = (ceil(n / 256), tokens), block 256: r_i = sum_j mix[i hc + j] r_j + w_i (u + u2) per element, hc <= 4
+// (`hcs_write`); u2 may be null.
+extern "C" __global__ void nc_hc_write(float* r, const float* mix, const float* w, const float* u, const float* u2, int n, int hc) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (i >= n) return;
+    float* rt = r + (size_t)t * hc * n + i;
+    float old[4];
+    for (int c = 0; c < hc; c++) old[c] = rt[(size_t)c * n];
+    float uu = u[(size_t)t * n + i];
+    if (u2) uu += u2[(size_t)t * n + i];
+    for (int a = 0; a < hc; a++) {
+        float acc = 0.0f;
+        for (int b = 0; b < hc; b++) acc += mix[a * hc + b] * old[b];
+        rt[(size_t)a * n] = acc + w[a] * uu;
+    }
+}
+
+// relu(c tanh(x / c))^2 (`relu2_clamped`); c = 0 is plain relu^2.
+__device__ __forceinline__ float nc_relu2c(float x, float c) {
+    float t = c > 0.0f ? tanhf(x * (1.0f / c)) * c : x;
+    float r = fmaxf(t, 0.0f);
+    return r * r;
+}
+
+extern "C" __global__ void nc_relu2(float* x, int n, float c) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] = nc_relu2c(x[i], c);
+}
+
+// swiglu_q's launch (grid = (ceil(n / 256), rows), block 32) for the ungated FFN: x = relu2c(x) in place, and its
+// int8 rows in quant_xq's layout at out for the down GEMV.
+extern "C" __global__ void nc_relu2_q(float* x, int n, float c, signed char* out) {
+    size_t o = (size_t)blockIdx.y * n + blockIdx.x * 256;
+    int i = threadIdx.x * 8;
+    bool part = (int)blockIdx.x * 256 + 256 > n;
+    unsigned m = part ? __ballot_sync(0xffffffff, blockIdx.x * 256 + i < n) : 0xffffffff;
+    if (blockIdx.x * 256 + i >= n) return;
+    float4 a = *(const float4*)(x + o + i), b = *(const float4*)(x + o + i + 4);
+    a = make_float4(nc_relu2c(a.x, c), nc_relu2c(a.y, c), nc_relu2c(a.z, c), nc_relu2c(a.w, c));
+    b = make_float4(nc_relu2c(b.x, c), nc_relu2c(b.y, c), nc_relu2c(b.z, c), nc_relu2c(b.w, c));
+    *(float4*)(x + o + i) = a; *(float4*)(x + o + i + 4) = b;
+    float* d = (float*)(out + (size_t)gridDim.y * n) + o / 32;
+    if (part) quant8(a, b, i, out + o, d, m); else quant8(a, b, i, out + o, d);
+}
+
+// grid = (ceil(n / 256), tokens): x = 0 (n floats a token at stride n).
+extern "C" __global__ void nc_zero(float* x, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[(size_t)blockIdx.y * n + i] = 0.0f;
+}
+
+// Gated DeltaProduct, `P` delta-rule steps a token (`delta_product_head`). grid = (value heads nv, dv / (8 R)[, rows]),
+// block 256. As deltanet_seq: a state row (dk floats, dk in 64/128/256) lives in the registers of L = dk / 16 lanes,
+// R = 32 / L rows a warp, 8 R rows a block. The tokens run in order; per token:
+//   S *= exp(g) once; for p < P: d = beta_p (v_p - S k_p), S += d k_p^T; o = S q * scale (read once, after the steps).
+// y + t * ych = [q nk dk | k P nk dk | v P nv dv] after conv + SiLU, not normalized: q and each k_p are l2-normalized
+// here as `l2_norm_eps` (x / sqrt(sum x^2 + l2eps)). beta: raw, P nv a token (step-major, sigmoid here); alpha: raw, nv
+// a token (g = softplus(alpha + dtb) * a here). o: nv dv a token.
+// tab: grid.z rows of one token each (row r as token r of y, beta, alpha and o), its state at tab[2 r + 1].
+extern "C" __global__ void __launch_bounds__(256) nc_deltaprod(const float* y, float* S, const float* beta, const float* alpha,
+        const float* dtb, const float* ga, float* o, int nk, int nv, int dk, int dv, int P, float scale, float l2eps,
+        int T, int ych, const u64* tab) {
+    __shared__ __align__(16) float kq[5 * 256];   // [q | k_0 .. k_{P-1}], P <= 4, dk <= 256
+    __shared__ float vs[4 * 64];                 // [P][rows of the block] (8 R <= 64)
+    __shared__ float gb[8];                      // beta_0 .. beta_{P-1}, then the decay at [7]
+    if (tab) {
+        size_t r = blockIdx.z;
+        S = (float*)tab[2 * r + 1]; y += r * ych; beta += r * P * nv; alpha += r * nv; o += r * nv * dv;
+    }
+    int L = dk >> 4, R = 32 / L, lane = threadIdx.x & 31, s = lane % L, vh = blockIdx.x, kh = vh % nk;
+    int rb = 8 * R, jb = blockIdx.y * rb, w = threadIdx.x >> 5, j0 = jb + w * R, j = j0 + lane / L;
+    bool act = j0 < dv;
+    float r[16];
+    float4* row = (float4*)(S + ((size_t)vh * dv + (act ? j : 0)) * dk);
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        float4 v = act ? row[s + L * i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        r[4 * i] = v.x; r[4 * i + 1] = v.y; r[4 * i + 2] = v.z; r[4 * i + 3] = v.w;
+    }
+    for (int t = 0; t < T; t++) {
+        const float* yt = y + (size_t)t * ych;
+        __syncthreads();
+        for (int i = threadIdx.x; i < (1 + P) * dk; i += 256) {
+            int p = i / dk - 1, c = i % dk;
+            kq[i] = p < 0 ? yt[kh * dk + c] : yt[nk * dk + ((size_t)p * nk + kh) * dk + c];
+        }
+        for (int i = threadIdx.x; i < P * rb; i += 256) {
+            int p = i / rb, c = i % rb;
+            vs[i] = jb + c < dv ? yt[(size_t)(1 + P) * nk * dk + ((size_t)p * nv + vh) * dv + jb + c] : 0.0f;
+        }
+        if (threadIdx.x < P) gb[threadIdx.x] = sigmoid(beta[(size_t)t * P * nv + threadIdx.x * nv + vh]);
+        if (threadIdx.x == 32) gb[7] = expf(softplus(alpha[(size_t)t * nv + vh] + dtb[vh]) * ga[vh]);
+        __syncthreads();
+        // l2 norms: warp w < 1 + P normalizes vector w of kq.
+        if (w < 1 + P) {
+            float* v = kq + w * dk;
+            float ss = 0.0f;
+            for (int i = lane; i < dk; i += 32) ss += v[i] * v[i];
+            ss = warp_sum(ss);
+            float n = (float)dk, sc = 1.0f / sqrtf(ss / n + l2eps / n), isn = 1.0f / sqrtf(n);
+            for (int i = lane; i < dk; i += 32) v[i] = v[i] * sc * isn;
+        }
+        __syncthreads();
+        if (!act) continue;
+        float gd = gb[7];
+#pragma unroll
+        for (int i = 0; i < 16; i++) r[i] *= gd;
+        for (int p = 0; p < P; p++) {
+            const float4* k4 = (const float4*)(kq + (1 + p) * dk) + s;
+            float sk = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                float4 kv = k4[L * i];
+                sk += r[4 * i] * kv.x + r[4 * i + 1] * kv.y + r[4 * i + 2] * kv.z + r[4 * i + 3] * kv.w;
+            }
+            for (int off = L >> 1; off; off >>= 1) sk += __shfl_xor_sync(0xffffffff, sk, off);
+            float d = gb[p] * (vs[p * rb + j - jb] - sk);
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                float4 kv = k4[L * i];
+                r[4 * i] += d * kv.x; r[4 * i + 1] += d * kv.y; r[4 * i + 2] += d * kv.z; r[4 * i + 3] += d * kv.w;
+            }
+        }
+        const float4* q4 = (const float4*)kq + s;
+        float oq = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            float4 qv = q4[L * i];
+            oq += r[4 * i] * qv.x + r[4 * i + 1] * qv.y + r[4 * i + 2] * qv.z + r[4 * i + 3] * qv.w;
+        }
+        for (int off = L >> 1; off; off >>= 1) oq += __shfl_xor_sync(0xffffffff, oq, off);
+        if (s == 0) o[(size_t)t * nv * dv + vh * dv + j] = oq * scale;
+    }
+    if (!act) return;
+#pragma unroll
+    for (int i = 0; i < 4; i++) row[s + L * i] = make_float4(r[4 * i], r[4 * i + 1], r[4 * i + 2], r[4 * i + 3]);
+}
+
+// grid = heads (all tokens' heads in a row), block 128: the gate first, then the norm (Mamba2 norm_before_gate =
+// false): o_h = rmsnorm(o_h * silu(z_h)) * w[(head % wh) n + i], in place. wh: heads the weight covers (1: shared).
+// xq not null: also quant_xq's layout of the output (rows = tokens).
+extern "C" __global__ void nc_norm_gate(float* o, const float* w, const float* z, int n, int wh, float eps, signed char* xq) {
+    float* h = o + (size_t)blockIdx.x * n;
+    const float* zh = z + (size_t)blockIdx.x * n;
+    const float* wr = w + (size_t)(blockIdx.x % wh) * n;
+    float s = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) { float v = h[i] * silu(zh[i]); h[i] = v; s += v * v; }
+    float sc = 1.0f / sqrtf(block_sum(s) / (float)n + eps);
+    __syncthreads();
+    for (int i = threadIdx.x; i < n; i += blockDim.x) h[i] = h[i] * sc * wr[i];
+    if (!xq) return;
+    __syncthreads();
+    size_t b = (size_t)blockIdx.x * n;
+    for (int i0 = 0; i0 < n; i0 += blockDim.x * 8) {
+        int i = i0 + threadIdx.x * 8;
+        unsigned m = __ballot_sync(0xffffffff, i < n);
+        if (i < n) quant8(*(const float4*)(h + i), *(const float4*)(h + i + 4), i, xq + b, (float*)(xq + (size_t)gridDim.x * n) + b / 32, m);
+    }
+}
+
+// grid = rows, block 256: LayerNorm with bias, out = (x - mean) / sqrt(var + eps) * w + b (population variance).
+extern "C" __global__ void nc_layer_norm(const float* x, int xs, const float* w, const float* b, float* out, int os, int n, float eps) {
+    const float* xr = x + (size_t)blockIdx.x * xs;
+    float* orow = out + (size_t)blockIdx.x * os;
+    float s = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) s += xr[i];
+    float mean = block_sum(s) / (float)n;
+    float v = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) { float d = xr[i] - mean; v += d * d; }
+    float sc = 1.0f / sqrtf(block_sum(v) / (float)n + eps);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) orow[i] = (xr[i] - mean) * sc * w[i] + b[i];
+}
+
+// grid = tokens (or rows), block = d (a multiple of 32, <= 1024): the DSA indexer key of each token, LayerNorm of its
+// raw `indexer.attn_k` row, stored at row `pos` of the key cache ik (d floats a position). pos = step[0] + t, or with
+// tab step[2 t] and the cache at tab[2 t] (one row a slot).
+extern "C" __global__ void nc_dsa_key(const float* raw, const float* w, const float* b, float* ik, const int* step, int d, float eps, const u64* tab) {
+    int t = blockIdx.x, i = threadIdx.x;
+    int pos = tab ? step[2 * t] : step[0] + t;
+    if (tab) ik = (float*)tab[2 * t];
+    float x = raw[(size_t)t * d + i];
+    float mean = block_sum(x) / (float)d;
+    float dv = x - mean;
+    float sc = 1.0f / sqrtf(block_sum(dv * dv) / (float)d + eps);
+    ik[(size_t)pos * d + i] = dv * sc * w[i] + b[i];
+}
+
+// grid = (cell blocks, rows), block 256 (8 warps, a cell a warp at a time): the lightning-indexer score of each cell
+// c <= pos of row r, sum_h (wsc iw[h]) relu(iq_h . ik_c) over NH heads of 128 (`dsa_cells`), into score row r (nbs
+// floats). A row that sees at most `top` cells is dense and scores nothing. pos and the key cache as nc_dsa_key.
+// iq: rows of NH * 128, iw: rows of NH.
+#define NC_DSA_D 128
+extern "C" __global__ void nc_dsa_score(const float* iq, const float* iw, const float* ik, float* score, const int* step,
+                                        int nh, float wsc, int nbs, int top, const u64* tab) {
+    __shared__ float4 sq[8 * NC_DSA_D / 4];
+    __shared__ float sw[8];
+    int r = blockIdx.y, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int pos = tab ? step[2 * r] : step[0] + r;
+    if (tab) ik = (const float*)tab[2 * r];
+    int n = pos + 1;
+    if (n <= top) return;
+    for (int i = threadIdx.x; i < nh * NC_DSA_D / 4; i += blockDim.x) sq[i] = ((const float4*)(iq + (size_t)r * nh * NC_DSA_D))[i];
+    if (threadIdx.x < nh) sw[threadIdx.x] = iw[(size_t)r * nh + threadIdx.x] * wsc;
+    __syncthreads();
+    float* sr = score + (size_t)r * nbs;
+    for (int c = blockIdx.x * 8 + w; c < n; c += gridDim.x * 8) {
+        float4 k = ((const float4*)(ik + (size_t)c * NC_DSA_D))[lane];
+        float s = 0.0f;
+        for (int h = 0; h < nh; h++) {
+            float4 q = sq[h * (NC_DSA_D / 4) + lane];
+            float dot = warp_sum(q.x * k.x + q.y * k.y + q.z * k.z + q.w * k.w);
+            s += fmaxf(dot, 0.0f) * sw[h];
+        }
+        if (lane == 0) sr[c] = s == 0.0f ? 0.0f : s;  // -0 and +0 are one key
+    }
+}
+
+// Order-preserving unsigned key of a float (larger float, larger key).
+__device__ __forceinline__ unsigned nc_fkey(float f) {
+    unsigned u = __float_as_uint(f);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+// libstdc++ `__heap_select` with comp(a, b) = score[a] > score[b] over cells 0 .. n-1 into h (top ints), as
+// `heap_select_top`: the cells llama.cpp's CPU top_k keeps, ties included. One thread.
+__device__ void nc_heap_adjust(int* h, const float* sc, int hole, int len, int v) {
+    int top_i = hole, child = hole;
+    while (child < (len - 1) / 2) {
+        child = 2 * (child + 1);
+        if (sc[h[child]] > sc[h[child - 1]]) child--;
+        h[hole] = h[child];
+        hole = child;
+    }
+    if ((len & 1) == 0 && len >= 2 && child == (len - 2) / 2) {
+        child = 2 * (child + 1);
+        h[hole] = h[child - 1];
+        hole = child - 1;
+    }
+    while (hole > top_i) {
+        int parent = (hole - 1) / 2;
+        if (!(sc[h[parent]] > sc[v])) break;
+        h[hole] = h[parent];
+        hole = parent;
+    }
+    h[hole] = v;
+}
+
+// grid = rows, block 1024: the `top` best cells of score row r (nbs floats) of a row that sees more than `top` cells,
+// as sel row r (sst ints) = [top, cells...] for the attention kernels; a dense row gets count -1. The set is
+// heap_select_top's: every cell above the top-th largest score, and of the cells tied with it the ones libstdc++
+// keeps. When all tied cells fit (the usual case) that is all of them, found by a radix select; otherwise one thread
+// replays the heap (rare: ties at the threshold, such as many cells scoring exactly 0). heap: top ints a row of
+// global scratch for that replay.
+extern "C" __global__ void __launch_bounds__(1024) nc_dsa_select(const float* score, int* sel, int* heap, const int* step,
+                                                                 int nbs, int top, int sst, int rows_tab) {
+    int r = blockIdx.x, tid = threadIdx.x;
+    int pos = rows_tab ? step[2 * r] : step[0] + r, n = pos + 1;
+    const float* sr = score + (size_t)r * nbs;
+    sel += (size_t)r * sst;
+    if (n <= top) { if (tid == 0) sel[0] = -1; return; }
+    __shared__ int hist[256];
+    __shared__ unsigned sthr;
+    __shared__ int skk, seq_tot;
+    unsigned thr = 0, hi = 0;
+    int kk = top;
+    for (int sh = 24; sh >= 0; sh -= 8) {
+        for (int i = tid; i < 256; i += blockDim.x) hist[i] = 0;
+        __syncthreads();
+        for (int i = tid; i < n; i += blockDim.x) { unsigned u = nc_fkey(sr[i]); if ((u & hi) == thr) atomicAdd(&hist[(u >> sh) & 255], 1); }
+        __syncthreads();
+        if (tid == 0) {
+            int bin = 255;
+            for (; bin > 0 && kk > hist[bin]; bin--) kk -= hist[bin];
+            sthr = thr | (unsigned)bin << sh; skk = kk;
+            if (sh == 0) seq_tot = hist[bin];  // cells equal to the threshold
+        }
+        __syncthreads();
+        thr = sthr; kk = skk; hi |= 255u << sh;
+        __syncthreads();
+    }
+    if (seq_tot != kk) {
+        // Ties at the threshold that do not all fit: replay libstdc++'s heap on one thread.
+        if (tid == 0) {
+            int* h = heap + (size_t)r * top;
+            for (int i = 0; i < top; i++) h[i] = i;
+            if (top >= 2) for (int p = (top - 2) / 2; ; p--) { nc_heap_adjust(h, sr, p, top, h[p]); if (p == 0) break; }
+            for (int i = top; i < n; i++) if (sr[i] > sr[h[0]]) nc_heap_adjust(h, sr, 0, top, i);
+            for (int i = 0; i < top; i++) sel[1 + i] = h[i];
+            sel[0] = top;
+        }
+        return;
+    }
+    // Every cell >= the threshold, in cell order.
+    int cs = (n + blockDim.x - 1) / blockDim.x, i0 = min(n, tid * cs), i1 = min(n, i0 + cs), cnt = 0, tot;
+    for (int i = i0; i < i1; i++) cnt += nc_fkey(sr[i]) >= thr;
+    int o = block_scan(cnt, &tot);
+    for (int i = i0; i < i1; i++) if (nc_fkey(sr[i]) >= thr) sel[1 + o++] = i;
+    if (tid == 0) sel[0] = top;
+}
+
+// The NemoChonk router's top-k in one warp (as minicpm5_topk_warp): sigmoid gate; selection by prob + bias (space 1),
+// logit + bias (space 2) or prob (0, or no bias); weights = the unbiased probs of the k picks, normalized (sum clamped
+// at 2^-14) and times extra_scale (0: none). Ties to the lower expert.
+__device__ void nc_topk_warp(const float* p, const float* bias, int space, int n, int k, float extra_scale, int lane, int& id, float& w) {
+    float prob[TOPK_R], score[TOPK_R];
+    for (int r = 0; r < TOPK_R; r++) {
+        int i = lane + 32 * r;
+        prob[r] = i < n ? 1.0f / (1.0f + expf(-p[i])) : 0.0f;
+        score[r] = i >= n ? -INFINITY : !bias || space == 0 ? prob[r] : space == 1 ? prob[r] + bias[i] : p[i] + bias[i];
+    }
+    unsigned taken = 0;
+    float sum = 0.0f, mine = 0.0f;
+    id = 0;
+    for (int j = 0; j < k; j++) {
+        unsigned bk = 0, bi = 0xffffffffu;
+        for (int r = 0; r < TOPK_R; r++) {
+            unsigned i = lane + 32 * r;
+            unsigned key = ink_f2key(score[r]);
+            if (i < (unsigned)n && !(taken >> r & 1) && key > bk) { bk = key; bi = i; }
+        }
+        unsigned mk = warp_max_u(bk);
+        bi = warp_min_u(bk == mk ? bi : 0xffffffffu);
+        float selected = 0.0f;
+        if ((bi & 31) == (unsigned)lane) { taken |= 1u << (bi >> 5); selected = prob[bi >> 5]; }
+        selected = __shfl_sync(0xffffffff, selected, bi & 31);
+        if (lane == j) { id = bi; mine = selected; }
+        sum += selected;
+    }
+    float scale = 1.0f / fmaxf(sum, 6.103515625e-5f);
+    if (extra_scale != 0.0f) scale *= extra_scale;
+    w = mine * scale;
+}
+
+// moe_route with the NemoChonk router (nc_topk_warp): the same outputs, mailbox and host-share words. h: the expert
+// input the CPU worker gets (the latent, nh floats a token).
+extern "C" __global__ void nc_moe_route(const float* p, int n, int k, float extra_scale, const int* table, int* ids,
+                                        float* wts, int* slots, float* wh, const float* h, unsigned int* mb, int nh,
+                                        int h_off, const int* step, int T, int* pid, int* hid, int hmin, const float* bias, int space) {
+    __shared__ int miss;
+    int lane = threadIdx.x & 31, kt = k * T;
+    unsigned int seq = step[1];
+    if (threadIdx.x == 0) miss = 0;
+    __syncthreads();
+    for (int t = threadIdx.x >> 5; t < T; t += blockDim.x >> 5) {
+        int id;
+        float w;
+        nc_topk_warp(p + (size_t)t * n, bias, space, n, k, extra_scale, lane, id, w);
+        int s = lane < k ? table[id] : 0;
+        unsigned missed = __ballot_sync(0xffffffffu, lane < k && s < 0);
+        int host = hid && hmin > 0 && __popc(missed) >= hmin ? 31 - __clz(missed) : -1;
+        if (lane < k) {
+            int o = t * k + lane;
+            ids[o] = id; wts[o] = w; slots[o] = s; wh[o] = s >= 0 || lane == host ? w : 0.0f;
+            if (hid) hid[o] = lane == host ? id : -1;
+            if (mb) { mb[32 + o] = id; mb[32 + kt + o] = __float_as_uint(w); mb[32 + 2 * kt + o] = lane == host ? -2 : s; }
+            if (pid && t == T - 1) pid[lane] = id;
+            if (s < 0) miss = 1;
+        }
+    }
+    __syncthreads();
+    if (!mb) return;
+    if (threadIdx.x == 0) mb[1] = T;
+    if (!miss) { if (threadIdx.x == 0) ((volatile unsigned int*)mb)[2] = seq; return; }
+    for (int i = threadIdx.x; i < nh * T; i += blockDim.x) mb[h_off + i] = __float_as_uint(h[i]);
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) *(volatile unsigned int*)mb = seq;
+}
+
+// grid = (ceil(n / 256), rows): kv_store for one token a row, row t at position step[2 t] of the caches at kvt[2 t]
+// (K) and kvt[2 t + 1] (V), as rms_norm_rope_qk_rows stores them (no norm, no RoPE: NemoChonk's NoPE MQA).
+extern "C" __global__ void nc_kv_store_rows(const float* k, const float* v, const u64* kvt, int n, const int* step, int hd) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (i >= n) return;
+    u16* kc = (u16*)kvt[2 * t];
+    u16* vc = (u16*)kvt[2 * t + 1];
+    size_t e = (size_t)step[2 * t] * n + i;
+    kv_store_one<K_MODE, TQ_KBITS>(kc, e, hd, k[(size_t)t * n + i], 1.0f);
+    kv_store_one<V_MODE, TQ_VBITS>(vc, e, hd, v[(size_t)t * n + i], 1.0f);
+}
