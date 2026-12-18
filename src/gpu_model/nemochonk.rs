@@ -373,8 +373,14 @@ pub(super) struct PfLay {
     q: usize, k: usize, v: usize, att: usize, nik: usize, nqn: usize, niq: usize, niw: usize,
     // FFN
     up: usize, y1: usize, ge: usize, ye: usize, yl: usize, yn: usize, y2: usize,
+    /// Rows of `ge` (routed expert hidden rows, n_ff_exp floats each): the MoE runs its experts in parts of at most
+    /// this many rows, so the region does not grow with chunk * k.
+    ge_rows: usize,
     pub(super) total: usize,
 }
+
+/// The most routed expert rows the prefill holds at once (`PfLay::ge_rows`): 8192 rows of n_ff_exp 4096 = 134 MB.
+const PF_GE_ROWS: usize = 8192;
 
 /// Largest per-expert row count of the routed up projection (n_ff_exp), over the MoE layers.
 fn ffe_max(m: &Model) -> usize { rows_max(m, "ffn_up_exps.weight") / m.cfg.n_expert.max(1) }
@@ -406,10 +412,15 @@ pub(super) fn pf_lay(m: &Model, chunk: usize) -> PfLay {
     let end_attn = at;
     let mut at = base;
     let mut take = |w: usize| { let o = at; at += (w * chunk).next_multiple_of(64); o };
-    let (up, y1, ge, ye, yl, yn, y2) = (take(ffd), take(ne), take(k * ffe), take(k * lat), take(lat), take(lat), take(ne));
+    // STRATA_NC_GE_ROWS: a smaller part size, for the parity checks of the MoE split into parts.
+    let ge_max = std::env::var("STRATA_NC_GE_ROWS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(PF_GE_ROWS);
+    let ge_rows = (chunk * k).min(ge_max.max(chunk));
+    let (up, y1, ye, yl, yn, y2) = (take(ffd), take(ne), take(k * lat), take(lat), take(lat), take(ne));
+    let ge = at;
+    at += (ge_rows * ffe).next_multiple_of(64);
     let total = at.max(end_delta).max(end_attn);
     PfLay { xs, r, h, s, rl, hl, wts, ids, slots, wh, xrow, inv, steps, mix, qkv, y, z, beta, alpha, o, q, k: kk, v, att, nik, nqn, niq, niw,
-            up, y1, ge, ye, yl, yn, y2, total }
+            up, y1, ge, ye, yl, yn, y2, ge_rows, total }
 }
 
 /// The chunk the NemoChonk prefill buffer is planned for: `STRATA_NC_CHUNK`, else the load's chunk capped at 2048 (the
@@ -704,43 +715,6 @@ impl GpuModel<'_> {
         let per = pf.staging.len() / (ub + db).max(1);
         ensure!(per > 0 || missed.is_empty(), "NemoChonk prefill: no staging room for one expert");
         let sp = pf.staging.addr();
-        // Groups: (experts with their up / down addresses, first row, end row).
-        let mut groups: Vec<(Vec<(usize, u64, u64)>, usize, usize)> = Vec::new();
-        if !res.is_empty() {
-            let v: Vec<_> = res.iter().map(|&e| { let s = cache.slot(il, e) as usize; (e, wu + (s * su) as u64, wd + (s * sd) as u64) }).collect();
-            let (lo, hi) = (start[res[0]], start[*res.last().unwrap()] + count[*res.last().unwrap()]);
-            groups.push((v, lo, hi));
-        }
-        let n_res_groups = groups.len();
-        for grp in missed.chunks(per.max(1)) {
-            let v: Vec<_> = grp.iter().enumerate().map(|(i, &e)| (e, sp + (i * ub) as u64, sp + (per * ub + i * db) as u64)).collect();
-            let (lo, hi) = (start[grp[0]], start[*grp.last().unwrap()] + count[*grp.last().unwrap()]);
-            groups.push((v, lo, hi));
-        }
-        // Tile lists: per group its up tiles (positions from 0, x rows through xrow) and its down tiles (positions
-        // from the group's first row).
-        let mut tiles: Vec<u64> = Vec::new();
-        let mut spans = Vec::new();
-        for (v, lo, _) in &groups {
-            let push = |tiles: &mut Vec<u64>, mi: usize, from: usize| {
-                let s0 = tiles.len() / 2;
-                for &(e, wup, wdn) in v {
-                    let w = if mi == 1 { wup } else { wdn };
-                    let (a, b) = (start[e], start[e] + count[e]);
-                    for m0 in (a..b).step_by(GEMM_BM) {
-                        tiles.extend([w, (m0 - from) as u64 | ((GEMM_BM.min(b - m0) as u64) << 32)]);
-                    }
-                }
-                (s0, tiles.len() / 2 - s0)
-            };
-            let u = push(&mut tiles, 1, 0);
-            let dn = push(&mut tiles, 2, *lo);
-            spans.push((u, dn));
-        }
-        ensure!(8 * tiles.len() <= pf.tiles.len(), "NemoChonk prefill: tile list overflow ({} tiles)", tiles.len() / 2);
-        g.put(&tiles, &pf.tiles, 0)?;
-        let tp = |s: usize| pf.tiles.addr() + 16 * s as u64;
-        let (ge, ye, xr) = (at(lay.ge), at(lay.ye), at(lay.xrow));
         let w_up = self.m.w.layer(il, MATS[1])?;
         let w_dn = self.m.w.layer(il, MATS[2])?;
         // Ask the drive for every missed expert of the layer at once (a background `MADV_WILLNEED` thread, in group
@@ -756,58 +730,102 @@ impl GpuModel<'_> {
             prof.staged.set((a + missed.len(), b + missed.len() * (ub + db)));
         }
         prof.lap(g.as_ref(), 5)?;
-        for (gi, ((v, lo, hi), ((us, un), (ds, dn)))) in groups.iter().zip(&spans).enumerate() {
-            if gi >= n_res_groups {
-                // Stage the group: runs of consecutive ids are contiguous in the weights. The copies queue on the
-                // stream after the GEMMs of the group before, so one staging buffer serves every group.
-                let mut i = 0;
-                for run in v.chunk_by(|a, b| b.0 == a.0 + 1) {
-                    let (e0, n) = (run[0].0, run.len());
-                    g.htod_wide(&w_up.data[e0 * ub..(e0 + n) * ub], &pf.staging, i * ub)?;
-                    g.htod_wide(&w_dn.data[e0 * db..(e0 + n) * db], &pf.staging, per * ub + i * db)?;
-                    i += n;
+        // Parts: experts with their up / down addresses, and the staged group to copy before the part (its first
+        // part). Resident experts first, then the missed ones `per` at a time in the staging buffer. A part holds at
+        // most `lay.ge_rows` rows (the `ge` region), so it is one contiguous row range lo..hi.
+        let staged: Vec<&[usize]> = missed.chunks(per.max(1)).collect();
+        let mut parts: Vec<(Vec<(usize, u64, u64)>, Option<usize>)> = Vec::new();
+        let mut split = |v: Vec<(usize, u64, u64)>, copy: Option<usize>| {
+            let (mut cur, mut rows, mut first) = (Vec::new(), 0, copy);
+            for x in v {
+                if rows + count[x.0] > lay.ge_rows && !cur.is_empty() {
+                    parts.push((std::mem::take(&mut cur), first.take()));
+                    rows = 0;
                 }
+                rows += count[x.0];
+                cur.push(x);
             }
-            if exact {
-                // The decode path's expert GEMVs, one output row per (token, expert) entry: the group's entries get
-                // their slot (a cache slot, or the index in the staging buffer), the others -1 (skipped).
-                let (ubase, ustride, dbase, dstride) =
-                    if gi < n_res_groups { (wu, su, wd, sd) } else { (sp, ub, sp + (per * ub) as u64, db) };
-                let mut sl = vec![-1i32; t * k];
-                for (i, &(e, _, _)) in v.iter().enumerate() {
-                    let s = if gi < n_res_groups { cache.slot(il, e) } else { i as i32 };
+            if !cur.is_empty() { parts.push((cur, first.take())); }
+        };
+        split(res.iter().map(|&e| { let s = cache.slot(il, e) as usize; (e, wu + (s * su) as u64, wd + (s * sd) as u64) }).collect(), None);
+        for (j, grp) in staged.iter().enumerate() {
+            split(grp.iter().enumerate().map(|(i, &e)| (e, sp + (i * ub) as u64, sp + (per * ub + i * db) as u64)).collect(), Some(j));
+        }
+        let span = |v: &[(usize, u64, u64)]| (start[v[0].0], start[v[v.len() - 1].0] + count[v[v.len() - 1].0]);
+        // Stage group j: runs of consecutive ids are contiguous in the weights. The copies queue on the stream after
+        // the GEMMs of the part before, so one staging buffer serves every group.
+        let copy = |j: usize| -> anyhow::Result<()> {
+            let mut i = 0;
+            for run in staged[j].chunk_by(|a, b| *b == *a + 1) {
+                let (e0, n) = (run[0], run.len());
+                g.htod_wide(&w_up.data[e0 * ub..(e0 + n) * ub], &pf.staging, i * ub)?;
+                g.htod_wide(&w_dn.data[e0 * db..(e0 + n) * db], &pf.staging, per * ub + i * db)?;
+                i += n;
+            }
+            Ok(())
+        };
+        let (ge, ye, xr) = (at(lay.ge), at(lay.ye), at(lay.xrow));
+        if exact {
+            // The decode path's expert GEMVs, one output row per (token, expert) entry: the part's entries get their
+            // slot (a cache slot, or the index in the staging buffer), the others -1 (skipped). Blocks of entries
+            // (whole tokens, at most `ge_rows` and 8192: the grid's y) go up, relu^2 and down through `ge`.
+            let n = t * k;
+            let step = (lay.ge_rows.min(8192) / k).max(1) * k;
+            for (v, cp) in &parts {
+                if let Some(j) = cp { copy(*j)?; }
+                let staged_part = cache.slot(il, v[0].0) < 0;
+                let (ubase, ustride, dbase, dstride) = if staged_part { (sp, ub, sp + (per * ub) as u64, db) } else { (wu, su, wd, sd) };
+                let mut sl = vec![-1i32; n];
+                for &(e, _, _) in v {
+                    // A staged expert's index in its group (groups are `per` consecutive missed experts).
+                    let s = if staged_part { (missed.iter().position(|&m| m == e).unwrap() % per) as i32 } else { cache.slot(il, e) };
                     for (j, &id) in ids.iter().enumerate() { if id as usize == e { sl[j] = s; } }
                 }
                 g.put(&sl, &pf.slab, lay.slots)?;
-                let n = t * k;
-                // At most 8192 entries a launch (the grid's y), a whole number of tokens each.
-                let step = (8192 / k).max(1) * k;
                 for e0 in (0..n).step_by(step) {
                     let m = (n - e0).min(step);
-                    g.moe_gemv(mu.ty, mu.rows, mu.cols, ubase, ustride, at(lay.slots) + 4 * e0 as u64, m, at(lay.hl) + (4 * (e0 / k) * lat) as u64, lat, k,
-                               ge + (4 * e0 * ffe) as u64, None, 0)?;
+                    g.moe_gemv(mu.ty, mu.rows, mu.cols, ubase, ustride, at(lay.slots) + 4 * e0 as u64, m, at(lay.hl) + (4 * (e0 / k) * lat) as u64, lat, k, ge, None, 0)?;
+                    g.nc_relu2(ge, m * ffe, c.relu2_clamp)?;
+                    g.moe_gemv(md.ty, md.rows, md.cols, dbase, dstride, at(lay.slots) + 4 * e0 as u64, m, ge, ffe, 1, ye + (4 * e0 * lat) as u64, None, 0)?;
                 }
-                // relu^2 over every entry: the earlier groups' rows are already through their down GEMV.
-                g.nc_relu2(ge, n * ffe, c.relu2_clamp)?;
-                for e0 in (0..n).step_by(step) {
-                    let m = (n - e0).min(step);
-                    g.moe_gemv(md.ty, md.rows, md.cols, dbase, dstride, at(lay.slots) + 4 * e0 as u64, m, ge + (4 * e0 * ffe) as u64, ffe, 1,
-                               ye + (4 * e0 * lat) as u64, None, 0)?;
-                }
-                continue;
             }
-            let rows = hi - lo;
-            g.gemm_grouped(mu.ty, mu.rows, mu.cols, tp(*us), &tiles[2 * us..2 * (us + un)], at(lay.hl), lat, t, xr, ge, ffe, 0)?;
-            g.nc_relu2(ge + (4 * lo * ffe) as u64, rows * ffe, c.relu2_clamp)?;
-            g.gemm_grouped(md.ty, md.rows, md.cols, tp(*ds), &tiles[2 * ds..2 * (ds + dn)], ge + (4 * lo * ffe) as u64, ffe, rows, 0,
-                           ye + (4 * lo * lat) as u64, lat, 0)?;
-            if gi < n_res_groups { prof.lap(g.as_ref(), 6)?; }
+            let id: Vec<i32> = (0..n as i32).collect();
+            g.put(&id, &pf.slab, lay.inv)?;
+        } else {
+            // Tile lists: per part its up tiles and its down tiles, positions from the part's first row (the up GEMM
+            // reads x rows through xrow from there, both write `ge` / `ye` from there).
+            let mut tiles: Vec<u64> = Vec::new();
+            let mut spans = Vec::new();
+            for (v, _) in &parts {
+                let lo = span(v).0;
+                let mut push = |w_of: &dyn Fn(&(usize, u64, u64)) -> u64| {
+                    let s0 = tiles.len() / 2;
+                    for x in v {
+                        let (a, b) = (start[x.0], start[x.0] + count[x.0]);
+                        for m0 in (a..b).step_by(GEMM_BM) {
+                            tiles.extend([w_of(x), (m0 - lo) as u64 | ((GEMM_BM.min(b - m0) as u64) << 32)]);
+                        }
+                    }
+                    (s0, tiles.len() / 2 - s0)
+                };
+                let u = push(&|x| x.1);
+                let d = push(&|x| x.2);
+                spans.push((u, d));
+            }
+            ensure!(8 * tiles.len() <= pf.tiles.len(), "NemoChonk prefill: tile list overflow ({} tiles)", tiles.len() / 2);
+            g.put(&tiles, &pf.tiles, 0)?;
+            let tp = |s: usize| pf.tiles.addr() + 16 * s as u64;
+            for ((v, cp), ((us, un), (ds, dn))) in parts.iter().zip(&spans) {
+                if let Some(j) = cp { copy(*j)?; }
+                let (lo, hi) = span(v);
+                let rows = hi - lo;
+                g.gemm_grouped(mu.ty, mu.rows, mu.cols, tp(*us), &tiles[2 * us..2 * (us + un)], at(lay.hl), lat, t, xr + 4 * lo as u64, ge, ffe, 0)?;
+                g.nc_relu2(ge, rows * ffe, c.relu2_clamp)?;
+                g.gemm_grouped(md.ty, md.rows, md.cols, tp(*ds), &tiles[2 * ds..2 * (ds + dn)], ge, ffe, rows, 0, ye + (4 * lo * lat) as u64, lat, 0)?;
+                if cp.is_none() && cache.slot(il, v[0].0) >= 0 { prof.lap(g.as_ref(), 6)?; }
+            }
         }
         prof.lap(g.as_ref(), 7)?;
-        if exact {
-            let id: Vec<i32> = (0..(t * k) as i32).collect();
-            g.put(&id, &pf.slab, lay.inv)?;
-        }
         g.nc_zero(at(lay.yl), lat, t)?;
         g.moe_combine_seq(at(lay.yl), ye, at(lay.wts), at(lay.inv), k, 0, 0, lat, t)?;
         Ok(ids)
