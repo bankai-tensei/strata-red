@@ -2427,6 +2427,7 @@ impl<'a> GpuModel<'a> {
     /// and attention regimes, so keep the rows in slot order.
     pub fn step_rows(&mut self, rows: &[(usize, u32, bool)]) -> anyhow::Result<Vec<(u32, Vec<f32>)>> {
         let prof = step_prof::on().then(|| (std::time::Instant::now(), self.worker.as_ref().map_or(Duration::ZERO, |w| w.busy()), self.misses, self.hits));
+        if prof.is_some() { step_prof::reset_distinct(); }  // a prompt's forwards since the last step are not this step's
         let (nt, nvoc) = (rows.len(), self.m.cfg.n_vocab);
         ensure!((1..=step_rows_max()).contains(&nt) && self.mtp.is_none(), "step_rows: {nt} rows");
         ensure!(rows.iter().all(|r| !self.windowed(r.0)), "step_rows: a slot with a sliding K/V window");
@@ -5765,6 +5766,7 @@ impl<'a> GpuModel<'a> {
                 let (hits, misses) = tally(&r);
                 self.hits += hits;
                 self.misses += misses;
+                if step_prof::on() { step_prof::distinct(&r); }
                 debug_assert!(misses == 0 || !cache.fully_resident(), "a missed expert in a fully resident cache");
                 cache.record(il, &r.iter().map(|x| x.0).collect::<Vec<_>>());
             }
@@ -6275,9 +6277,20 @@ mod step_prof {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
     #[derive(Default, Clone, Copy)]
-    struct Acc { n: u64, prep: f64, pass: f64, after: f64, cpu: f64, misses: u64, hits: u64 }
-    const Z: Acc = Acc { n: 0, prep: 0.0, pass: 0.0, after: 0.0, cpu: 0.0, misses: 0, hits: 0 };
+    struct Acc { n: u64, prep: f64, pass: f64, after: f64, cpu: f64, misses: u64, hits: u64, dist: u64, dist_miss: u64 }
+    const Z: Acc = Acc { n: 0, prep: 0.0, pass: 0.0, after: 0.0, cpu: 0.0, misses: 0, hits: 0, dist: 0, dist_miss: 0 };
     static ACC: Mutex<[Acc; 9]> = Mutex::new([Z; 9]);
+    /// Distinct experts the current step routed to, summed over layers: all of them, and the missed ones (each a
+    /// weight read for the CPU worker however many rows use it). `add` books them to the step's row count.
+    static DIST: Mutex<(u64, u64)> = Mutex::new((0, 0));
+    pub fn reset_distinct() { *DIST.lock().unwrap() = (0, 0); }
+    pub fn distinct(r: &[(i32, f32, i32)]) {
+        let mut all: Vec<i32> = r.iter().map(|x| x.0).collect();
+        let mut miss: Vec<i32> = r.iter().filter(|x| x.2 < 0).map(|x| x.0).collect();
+        all.sort_unstable(); all.dedup(); miss.sort_unstable(); miss.dedup();
+        let mut d = DIST.lock().unwrap();
+        d.0 += all.len() as u64; d.1 += miss.len() as u64;
+    }
     pub fn on() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var_os("STRATA_STEP_PROF").is_some())
@@ -6293,12 +6306,15 @@ mod step_prof {
         e.cpu += cpu.as_secs_f64();
         e.misses += misses as u64;
         e.hits += hits as u64;
+        let (d, dm) = std::mem::take(&mut *DIST.lock().unwrap());
+        e.dist += d;
+        e.dist_miss += dm;
         if a.iter().map(|x| x.n).sum::<u64>() % 512 == 0 {
             for (r, x) in a.iter().enumerate().filter(|(_, x)| x.n > 0) {
                 let n = x.n as f64;
-                crate::say!("step prof rows={r}: {} steps, ms/step prep {:.2} pass {:.2} after {:.2} | cpu worker busy {:.2} | misses/step {:.1} of {:.1}",
+                crate::say!("step prof rows={r}: {} steps, ms/step prep {:.2} pass {:.2} after {:.2} | cpu worker busy {:.2} | misses/step {:.1} of {:.1} | distinct experts/step {:.1}, missed {:.1}",
                     x.n, 1e3 * x.prep / n, 1e3 * x.pass / n, 1e3 * x.after / n, 1e3 * x.cpu / n,
-                    x.misses as f64 / n, (x.misses + x.hits) as f64 / n);
+                    x.misses as f64 / n, (x.misses + x.hits) as f64 / n, x.dist as f64 / n, x.dist_miss as f64 / n);
             }
             *a = [Z; 9];
         }
