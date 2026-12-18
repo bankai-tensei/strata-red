@@ -46,6 +46,22 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::time::Duration;
 
+/// `STRATA_ROUTE_LOG=path`: every forward's routing appended to `path`, per MoE layer one record of u32 layer, u32
+/// rows (tokens of the forward), u32 entries, then per entry i32 expert and i32 slot (< 0: missed, run on the CPU).
+/// For studying the expert placement offline.
+fn route_log(il: usize, nt: usize, r: &[(i32, f32, i32)]) {
+    use std::io::Write;
+    static LOG: std::sync::LazyLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::LazyLock::new(|| {
+        let p = std::env::var_os("STRATA_ROUTE_LOG")?;
+        std::fs::OpenOptions::new().create(true).append(true).open(p).ok().map(std::sync::Mutex::new)
+    });
+    let Some(l) = LOG.as_ref() else { return };
+    let mut b = Vec::with_capacity(12 + 8 * r.len());
+    for v in [il as u32, nt as u32, r.len() as u32] { b.extend(v.to_le_bytes()); }
+    for &(e, _, s) in r { b.extend(e.to_le_bytes()); b.extend(s.to_le_bytes()); }
+    let _ = l.lock().unwrap().write_all(&b);
+}
+
 /// Hits and misses of one layer's routing read from the mailbox (a slot < 0 is an expert on the CPU). R1 prints
 /// their sum per run; `record` and the hit rate use the same numbers.
 fn tally(routing: &[(i32, f32, i32)]) -> (usize, usize) {
@@ -5777,6 +5793,7 @@ impl<'a> GpuModel<'a> {
                 self.hits += hits;
                 self.misses += misses;
                 if step_prof::on() { step_prof::distinct(&r); }
+                route_log(il, nt, &r);
                 debug_assert!(misses == 0 || !cache.fully_resident(), "a missed expert in a fully resident cache");
                 cache.record(il, &r.iter().map(|x| x.0).collect::<Vec<_>>());
             }

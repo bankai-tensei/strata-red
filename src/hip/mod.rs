@@ -32,6 +32,15 @@ static TRACE: LazyLock<bool> = LazyLock::new(|| std::env::var_os("STRATA_HIP_TRA
 static KPROF: LazyLock<bool> = LazyLock::new(|| std::env::var_os("STRATA_KPROF").is_some());
 static KPROF_T: Mutex<std::collections::BTreeMap<String, (f64, u64)>> = Mutex::new(std::collections::BTreeMap::new());
 
+/// `STRATA_ALLOC_LOG=MB`: every device allocation of at least MB megabytes, with the running total of all of them.
+fn alloc_log(bytes: usize) {
+    static MIN: LazyLock<Option<usize>> = LazyLock::new(|| std::env::var("STRATA_ALLOC_LOG").ok().and_then(|v| v.parse().ok()));
+    static TOTAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let Some(min) = *MIN else { return };
+    let t = TOTAL.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed) + bytes;
+    if bytes >= min << 20 { crate::say!("alloc {:.1} MB (all allocations {:.0} MB)", bytes as f64 / 1048576.0, t as f64 / 1048576.0); }
+}
+
 /// `STRATA_KTIME=1`: GPU time of each kernel kind in the forwards `Backend::graph` would record (decode steps), from
 /// timing events between launches. Graphs are off; each forward is queued behind a ~30 ms `kt_spin` so its kernels run
 /// back to back as in a replay, and a timing event follows every launch. A row's time is its kernel plus the gap
@@ -1706,6 +1715,7 @@ impl Backend for Gpu {
         self.check_floor(bytes)?;
         let b = SubAlloc::alloc_or_raw(&self.sub, &self.hip, Some(&self.freed), bytes)?;
         self.memset(&b)?;
+        alloc_log(bytes);
         Ok(b)
     }
 
