@@ -438,8 +438,10 @@ pub(super) fn pf_chunk(chunk: usize) -> usize {
 /// `STRATA_NC_PF_PROF=1`: per chunk, the wall time of each phase (the stream synced between phases, so the chunk
 /// runs slower) and the staged expert traffic, printed when the chunk ends.
 struct PfProf { on: bool, at: std::cell::Cell<std::time::Instant>, ms: std::cell::RefCell<[f64; PF_PHASES]>, staged: std::cell::Cell<(usize, usize)> }
-const PF_PHASES: usize = 9;
-const PF_NAMES: [&str; PF_PHASES] = ["embed", "read+router", "delta", "attn", "dense-ffn", "route+plan", "resident", "staged", "combine+up"];
+const PF_PHASES: usize = 12;
+// "attn" is the projections, the dense rows and the output; "a-score", "a-select" and "a-rows" split the rows past top_k.
+const PF_NAMES: [&str; PF_PHASES] = ["embed", "read+router", "delta", "attn", "dense-ffn", "route+plan", "resident", "staged", "combine+up",
+                                     "a-score", "a-select", "a-rows"];
 impl PfProf {
     fn new() -> Self {
         let on = std::env::var_os("STRATA_NC_PF_PROF").is_some_and(|v| v != "0");
@@ -635,9 +637,12 @@ impl GpuModel<'_> {
                                 let (di, dn, top) = (c.idx_head_dim, c.idx_n_head, c.idx_top_k);
                                 let wsc = 1.0 / ((di * dn) as f32).sqrt();
                                 let (sc, sl, hp) = if gather { (p("ncpfsc"), p("ncpfsel"), p("ncpfheap")) } else { (p("ncsc"), p("ncsel"), p("ncheap")) };
+                                if r0 == flash { prof.lap(g.as_ref(), 3)?; }
                                 g.nc_dsa_score(at(lay.niq) + (4 * r0 * dn * di) as u64, at(lay.niw) + (4 * r0 * dn) as u64, dsa.ik[self.cur].addr(),
                                                sc, st, dn, wsc, self.ctx, top, n, self.ctx, 0)?;
+                                prof.lap(g.as_ref(), 9)?;
                                 g.nc_dsa_select(sc, sl, hp, st, self.ctx, top, 1 + top, n, false)?;
+                                prof.lap(g.as_ref(), 10)?;
                                 (sl, 1 + top)
                             }
                             _ => (0, 0),
@@ -648,6 +653,7 @@ impl GpuModel<'_> {
                         } else {
                             g.attn_decode_q(qr, kca, vca, 0, ar, p("attp"), st, nh, nkv, hd, scale, super::gq_min(pos0 + r0, n), n, 0, sel, sst, 0, 0)?;
                         }
+                        prof.lap(g.as_ref(), 11)?;
                         r0 += n;
                     }
                     dense(o, att, nh * hd, at(lay.mix), ne)?;
