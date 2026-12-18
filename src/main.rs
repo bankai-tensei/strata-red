@@ -488,7 +488,9 @@ impl Runner<'_> {
     /// later requests that rewrite the history). Returns the logits and the number of tokens reused.
     /// `ids`, `h`, `s`: the prompt, the history and the system block, tokenized.
     fn chat(&mut self, ids: Vec<u32>, h: &[u32], s: &[u32], live: &mut term::Live) -> anyhow::Result<(Vec<u32>, Vec<f32>, usize)> {
-        let keep = if ids.starts_with(h) { h.len() } else {
+        // A Mistral-format prompt ends with `[/INST]` and has no assistant header, so the history is the whole prompt:
+        // keep all but its last token, whose logits the prefill must give (`prefill_cached` needs keep < len).
+        let keep = if ids.starts_with(h) { h.len().min(ids.len().saturating_sub(1)) } else {
             let at = ids.iter().zip(h).position(|(a, b)| a != b).unwrap_or(ids.len().min(h.len()));
             crate::detail!("chat: no history prefix ({} prompt ids, {} history ids, first difference at {at}): nothing is reused or saved", ids.len(), h.len());
             0
