@@ -145,6 +145,8 @@ impl CpuWorker {
             let fused_enabled = !m.w.g.moe.no_fused;
             let fused: Vec<bool> = (0..=moe_layers.iter().copied().max().unwrap_or(0))
                 .map(|il| fused_enabled && crate::cpu_moe::fused_experts_supported(m, il)).collect();
+            let nc_async = m.cfg.hc_static;
+            let nc_ahead = std::env::var("STRATA_NC_AHEAD").is_ok_and(|v| v == "1");
             let mut decode_scratch = crate::cpu_moe::DecodeExpertScratch::new();
             let mut multi_scratch = crate::cpu_moe::MultiExpertScratch::new();
             let mut route_words = Vec::new();
@@ -157,7 +159,23 @@ impl CpuWorker {
             let w = |i: usize| host as *mut u32 as usize + 4 * i;
             // Every forward raises the first MoE layer first: a newer seq there means the GPU started the next token.
             let first = moe_layers.first().map_or(0, |&il| il * lay.stride);
+            // STRATA_WORKER_PROF=1: where the worker's time goes, printed every 512 tokens (ns sums): waiting for a
+            // layer's request (the GPU's part), reading the activations, the read-ahead calls, the experts, and the
+            // result write; with requests (layers that missed) and missed experts per token.
+            let wprof = std::env::var_os("STRATA_WORKER_PROF").is_some();
+            let mut wp = [0u64; 8];  // wait, read, ahead, compute, write, requests, experts, tokens
+            let mut tw = Instant::now();
             while let Ok(seq) = rx.recv() {
+                if wprof {
+                    wp[7] += 1;
+                    if wp[7] % 512 == 0 {
+                        let t = wp[7] as f64 * 1e6;
+                        crate::say!("worker prof: per token ms: wait {:.2} read {:.2} ahead {:.2} experts {:.2} write {:.2}; {:.1} requests, {:.1} missed experts",
+                                    wp[0] as f64 / t, wp[1] as f64 / t, wp[2] as f64 / t, wp[3] as f64 / t, wp[4] as f64 / t,
+                                    wp[5] as f64 / wp[7] as f64, wp[6] as f64 / wp[7] as f64);
+                        wp = [0; 8];
+                    }
+                }
                 for &il in &moe_layers {
                     let b = il * lay.stride;
                     let at = |o: usize| (w(b + o)) as *mut u32;
@@ -169,7 +187,9 @@ impl CpuWorker {
                         let f = |o: usize| (w(first + o) as *mut u32).read_volatile();
                         skip_word(seq, at(SKIP).read_volatile(), f(REQ), f(SKIP))
                     };
+                    if wprof { tw = Instant::now(); }
                     let Some(r) = wait_req_hot(seq, req, skip, &st) else { return };
+                    if wprof { wp[0] += tw.elapsed().as_nanos() as u64; }
                     if r != seq { continue; }
                     // mfence: loads of write-combining memory (the Vulkan BAR mailbox) are weakly ordered, so an
                     // acquire fence (no instruction on x86) would not keep them after the REQ load.
@@ -184,6 +204,7 @@ impl CpuWorker {
                     unsafe { read_wc(at(IDS), &mut route_words) };
                     let v = &route_words;
                     let keep = tail_select(v, kt, k);
+                    let t_read = Instant::now();
                     // Slot -1: the CPU's (-2: the GPU reads it from host memory, the host share; >= 0: in VRAM).
                     if let Some(pre) = &pre {
                         let mut missed: Vec<_> = (0..kt).filter(|&j| v[2 * kt + j] as i32 == -1 && keep[j]).map(|j| v[j] as usize).collect();
@@ -199,7 +220,18 @@ impl CpuWorker {
                         // calls cost ~1 us per 128 KB when the pages are cached, too much for every decode token).
                         // Not on Windows: there each PrefetchVirtualMemory call stalls the worker even when the pages
                         // are in RAM, and MTP 2/3 decode lost 25-30% with it.
-                        if nt > 2 && !cfg!(windows) { for (p, n) in rs { crate::weights::will_need(p, n) } } else if !rs.is_empty() { pre.send(rs) }
+                        // NemoChonk (`hc_static`): a `serve --parallel` step of 3-4 rows is a request like this too, and
+                        // there the calls on cached pages took ~17 ms of a ~56 ms worker step (4 chats); its experts
+                        // go to the read-ahead thread as for one token (`STRATA_NC_AHEAD=1`: the calls here).
+                        if nt > 2 && !cfg!(windows) && (!nc_async || nc_ahead) { for (p, n) in rs { crate::weights::will_need(p, n) } }
+                        else if !rs.is_empty() { pre.send(rs) }
+                    }
+                    let t_ahead = Instant::now();
+                    if wprof {
+                        let mut miss: Vec<u32> = (0..kt).filter(|&j| v[2 * kt + j] as i32 == -1).map(|j| v[j]).collect();
+                        miss.sort_unstable(); miss.dedup();
+                        wp[1] += (t_read - t0).as_nanos() as u64; wp[2] += (t_ahead - t_read).as_nanos() as u64;
+                        wp[5] += 1; wp[6] += miss.len() as u64;
                     }
                     let zero = |t: usize| unsafe { std::ptr::write_bytes(at(lay.y + t * n) as *mut f32, 0, n) };
                     if nt > 1 {
@@ -251,11 +283,14 @@ impl CpuWorker {
                     }
                     // SeqCst fences (mfence on x86) also order and flush write-combining stores (Vulkan maps the
                     // mailbox through the BAR): y before DONE, and DONE out now.
+                    let t_done = Instant::now();
+                    if wprof { wp[3] += (t_done - t_ahead).as_nanos() as u64; }
                     if let Some(d) = delay { if (seq as usize * 31 + il) % 17 == 0 { std::thread::sleep(d) } }
                     fence(Ordering::SeqCst);
                     unsafe { at(DONE).write_volatile(seq) };
                     fence(Ordering::SeqCst);
                     bn.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    if wprof { wp[4] += t_done.elapsed().as_nanos() as u64; }
 
                 }
             }
