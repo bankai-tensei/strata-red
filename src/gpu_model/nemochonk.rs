@@ -478,6 +478,8 @@ struct PfExact { attn: bool, proj: bool, moe: bool, noflash: bool }
 const PF_SEL_ROWS: usize = 128;
 /// `STRATA_NC_PF_GATHER=0`: rows past top_k attend through the decode kernel TMAX rows at a time instead.
 fn pf_gather_on() -> bool { !std::env::var("STRATA_NC_PF_GATHER").is_ok_and(|v| v == "0") }
+/// `STRATA_NC_PF_WMMA=0`: the gather rows take the scalar f32 `attn_prefill_gather` instead of `nc_attn_gather_wmma`.
+fn pf_wmma_on() -> bool { !std::env::var("STRATA_NC_PF_WMMA").is_ok_and(|v| v == "0") }
 fn pf_exact() -> PfExact {
     let Ok(v) = std::env::var("STRATA_NC_PF_EXACT") else { return PfExact::default() };
     let all = v == "1" || v == "all";
@@ -628,6 +630,7 @@ impl GpuModel<'_> {
                     let p = |n: &str| self.bufs[n].addr();
                     let gather = !exact.attn && nc.dsa.is_some() && pf_gather_on() && self.bufs.contains_key("ncpfsel")
                         && g.has_qsa_gather() && crate::cuda::attn_prefill_gather_fits(nh, nkv, hd);
+                    let wmma = gather && pf_wmma_on() && g.has_nc_gather_wmma() && hd == 256 && nh == 16 * nkv;
                     let mut r0 = flash;
                     while r0 < t {
                         let n = (t - r0).min(if gather { PF_SEL_ROWS } else { tm });
@@ -648,7 +651,9 @@ impl GpuModel<'_> {
                             _ => (0, 0),
                         };
                         let (qr, ar) = (qb + (4 * r0 * nh * hd) as u64, att + (4 * r0 * nh * hd) as u64);
-                        if gather {
+                        if gather && wmma {
+                            g.nc_attn_gather_wmma(qr, kca, vca, ar, st, n, nh, nkv, hd, scale, sel, sst)?;
+                        } else if gather {
                             g.attn_prefill_gather(qr, kca, vca, 0, ar, st, n, nh, nkv, hd, scale, sel, sst)?;
                         } else {
                             g.attn_decode_q(qr, kca, vca, 0, ar, p("attp"), st, nh, nkv, hd, scale, super::gq_min(pos0 + r0, n), n, 0, sel, sst, 0, 0)?;

@@ -734,6 +734,13 @@ pub trait Backend: Send {
                            _hd: usize, _scale: f32, _sel: u64, _sst: usize) -> anyhow::Result<()> {
         anyhow::bail!("{}: QSA gather prefill not implemented", self.name())
     }
+    /// NemoChonk prefill: `attn_prefill_gather`'s rows (sel lists, no gate) for a query group of 16 and head_dim 256 on
+    /// the matrix cores; Q and the softmax weights are rounded to f16. Only where `has_nc_gather_wmma`.
+    fn nc_attn_gather_wmma(&self, _q: u64, _kc: u64, _vc: u64, _out: u64, _step: u64, _t: usize, _nh: usize, _nkv: usize, _hd: usize,
+                           _scale: f32, _sel: u64, _sst: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nc_attn_gather_wmma not implemented", self.name())
+    }
+    fn has_nc_gather_wmma(&self) -> bool { false }
     /// `attn_prefill_gather` is available: prefill may hand eligible QSA rows to it at depth. False keeps the tile
     /// sweep for unsupported KV layouts or backends without a gather implementation.
     fn has_qsa_gather(&self) -> bool { false }

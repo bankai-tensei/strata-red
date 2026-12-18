@@ -8729,6 +8729,112 @@ extern "C" __global__ void __launch_bounds__(128) attn_prefill_gather(const floa
     }
 }
 
+#if STRATA_HIP
+// NemoChonk prefill: `attn_prefill_gather`'s rows (sel lists [count, cells...], -1 dense; no gate) on the WMMA matrix
+// cores, for a query group of 16 and head_dim 256. grid = (T, nkv), block = 128 (4 waves): one query row, its 16
+// heads as one 16-row tile. Cells are gathered 32 at a time into shared memory as f16 (ldkv dequantizes q8 there).
+// S = Q K^T: wave w computes the 16 x 16 tile of cells 16 (w & 1) .. +16 over dims 128 (w >> 1) .. +128, and the two
+// halves add in shared memory; the online softmax is mla_attn_wmma's (wave w keeps heads 4w .. 4w + 3); O += P V:
+// wave w the dims 64 w .. +64. Q (times scale) and the softmax weights are rounded to f16, as the flash prefill does.
+extern "C" __global__ void __launch_bounds__(128) nc_attn_gather_wmma(const float* q, const u16* kc, const u16* vc, float* out,
+                                                                      const int* step, int nh, int nkv, float scale,
+                                                                      const int* sel, int sst) {
+#if GEMM_WMMA
+    constexpr int HD = 256, HS = HD + 8, C = 32;
+    __shared__ __align__(16) u16 ks[C * HS];
+    __shared__ __align__(16) u16 vs[C * HS];
+    __shared__ float sp[2 * 16 * 33];
+    __shared__ __align__(16) u16 ps[16 * 40];
+    __shared__ float al[16], sums[16];
+    const float ninf = __int_as_float(0xff800000);
+    const int t = blockIdx.x, kvh = blockIdx.y, w = threadIdx.x >> 5, l = threadIdx.x & 31, l16 = l & 15;
+    const int w0 = STRATA_WMMA_K0(l), nt = w & 1, kh = w >> 1;
+    const int* s = sel + (size_t)t * sst;
+    int n = s[0];
+    const bool dense = n < 0;
+    if (dense) n = step[0] + t + 1;
+    strata_hip::strata_hk qa[8];
+    {
+        const float* qr = q + ((size_t)t * nh + kvh * 16 + l16) * HD + kh * 128;
+#pragma unroll
+        for (int k = 0; k < 8; k++)
+#pragma unroll
+            for (int e = 0; e < STRATA_WMMA_K; e++) qa[k][e] = (_Float16)(qr[16 * k + w0 + e] * scale);
+    }
+    strata_hip::strata_f8 acc[4];
+#pragma unroll
+    for (int j = 0; j < 4; j++)
+#pragma unroll
+        for (int i = 0; i < 8; i++) acc[j][i] = 0.0f;
+    float rm[4] = {ninf, ninf, ninf, ninf}, rl[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int j0 = 0; j0 < n; j0 += C) {
+        __syncthreads();  // the last tile's K, V and P are read
+        for (int i = threadIdx.x; i < C * HD / 8; i += 128) {
+            int r = i / (HD / 8), c = i % (HD / 8), j = j0 + r;
+            unsigned kr[4] = {0u, 0u, 0u, 0u}, vr[4] = {0u, 0u, 0u, 0u};
+            if (j < n) {
+                size_t o = ((size_t)(dense ? j : s[1 + j]) * nkv + kvh) * HD + 8 * c;
+                ldkv<K_MODE, 8, TQ_KBITS>(kc, o, HD, kr);
+                ldkv<V_MODE, 8, TQ_VBITS>(vc, o, HD, vr);
+            }
+            *(uint4*)(ks + r * HS + 8 * c) = make_uint4(kr[0], kr[1], kr[2], kr[3]);
+            *(uint4*)(vs + r * HS + 8 * c) = make_uint4(vr[0], vr[1], vr[2], vr[3]);
+        }
+        __syncthreads();
+        {
+            strata_hip::strata_f8 c;
+#pragma unroll
+            for (int i = 0; i < 8; i++) c[i] = 0.0f;
+            const u16* kb = ks + (nt * 16 + l16) * HS + kh * 128 + w0;
+#pragma unroll
+            for (int k = 0; k < 8; k++) c = strata_hip::strata_wmma(qa[k], strata_hip::strata_ld_wmma(kb + 16 * k), c);
+#pragma unroll
+            for (int i = 0; i < 8; i++) sp[(kh * 16 + STRATA_WMMA_ROW(l, i)) * 33 + nt * 16 + l16] = c[i];
+        }
+        __syncthreads();
+        const bool ok = j0 + l < n;
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            int r = 4 * w + i;
+            float sv = ok ? sp[r * 33 + l] + sp[(16 + r) * 33 + l] : ninf, mx = sv;
+            for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, o));
+            float mn = fmaxf(rm[i], mx), a = expf(rm[i] - mn), p = ok ? expf(sv - mn) : 0.0f, sum = p;
+            for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffff, sum, o);
+            rl[i] = rl[i] * a + sum;
+            rm[i] = mn;
+            ps[r * 40 + l] = f2h(p);
+            if (l == 0) al[r] = a;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < 8; i++) {
+            float a = al[STRATA_WMMA_ROW(l, i)];
+#pragma unroll
+            for (int j = 0; j < 4; j++) acc[j][i] *= a;
+        }
+#pragma unroll
+        for (int k0 = 0; k0 < C; k0 += 16) {
+            strata_hip::strata_hk pa = strata_hip::strata_ld_wmma(ps + l16 * 40 + k0 + w0);
+            const u16* vb = vs + (k0 + w0) * HS + 64 * w + l16;
+#pragma unroll
+            for (int j = 0; j < 4; j++) acc[j] = strata_hip::strata_wmma(pa, strata_hip::strata_ld_wmma_t(vb + 16 * j, HS), acc[j]);
+        }
+    }
+    __syncthreads();
+    if (l == 0)
+        for (int i = 0; i < 4; i++) sums[4 * w + i] = rl[i];
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+        int r = STRATA_WMMA_ROW(l, i);
+        float inv = sums[r] > 0.0f ? 1.0f / sums[r] : 0.0f;
+        float* o = out + ((size_t)t * nh + kvh * 16 + r) * HD + 64 * w + l16;
+#pragma unroll
+        for (int j = 0; j < 4; j++) o[16 * j] = acc[j][i] * inv;
+    }
+#endif
+}
+#endif
 
 // ---- QSA sparse attention indexer (qwen4exp, see Model::qsa) ----
 // Raw indexer keys (128 dims) are pooled per block of 4 positions: mean, rms norm, NEOX rope at the block's first

@@ -1396,7 +1396,7 @@ fn drm_free(total: usize, bus: Option<&str>) -> Option<usize> {
 /// plus the kernels `kernels.cu` compiles only under `STRATA_HIP`.
 fn kernel_names() -> Vec<String> {
     let mut v = crate::cuda::kernel_names_with(false, true);
-    v.extend(["mla_attn_wmma", "idx_score_wmma", "mla_qpack", "swiglu_q2", "hc_up_mix_q8_0", "qsa_sel_hist", "qsa_sel_count", "qsa_sel_write", "rms_norm_streams_q8", "dense_prefetch", "qsa_pool_rows", "rope_neox_rows", "qsa_score_rows", "qsa_select_rows", "moe_group", "moe_gemv_grp_q4_k", "gemvn_sk_q8_0"].map(String::from));
+    v.extend(["mla_attn_wmma", "nc_attn_gather_wmma", "idx_score_wmma", "mla_qpack", "swiglu_q2", "hc_up_mix_q8_0", "qsa_sel_hist", "qsa_sel_count", "qsa_sel_write", "rms_norm_streams_q8", "dense_prefetch", "qsa_pool_rows", "rope_neox_rows", "qsa_score_rows", "qsa_select_rows", "moe_group", "moe_gemv_grp_q4_k", "gemvn_sk_q8_0"].map(String::from));
     v
 }
 
@@ -2287,6 +2287,16 @@ impl Backend for Gpu {
                 q, kc, vc, qg, out, step, t as i32, nh as i32, nkv as i32, scale, sel, sst as i32);
         Ok(())
     }
+    fn nc_attn_gather_wmma(&self, q: u64, kc: u64, vc: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32,
+                           sel: u64, sst: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(self.has_nc_gather_wmma() && hd == 256 && nkv > 0 && nh == 16 * nkv,
+                        "nc_attn_gather_wmma: {nh} heads of {hd} on {nkv} KV heads, or no WMMA / a turbo K/V cache");
+        launch!(self, "nc_attn_gather_wmma", cfg((t as u32, nkv as u32), 128, 0), q, kc, vc, out, step, nh as i32, nkv as i32, scale, sel, sst as i32);
+        Ok(())
+    }
+    /// WMMA compiled in (`GEMM_WMMA`, as `wmma_gemm`) and a K/V cache the gather reads.
+    fn has_nc_gather_wmma(&self) -> bool { self.wmma_gemm() && self.has_qsa_gather() }
+
     /// Not on a turbo K/V cache: the gather does not rotate Q (`attn_prefill_gather_reads_kv`).
     fn has_qsa_gather(&self) -> bool { crate::cuda::attn_prefill_gather_reads_kv(self.kv_k_mode, self.kv_v_mode) }
 
