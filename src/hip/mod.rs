@@ -1241,6 +1241,81 @@ fn wmma_on(arch: &str) -> bool {
 }
 
 /// Pinned host allocation freed with the runtime that made it.
+/// `Backend::async_upload` on HIP: a thread copies each part through a pinned ring of its own and DMAs it on its
+/// own queue, then reports the id once the queue has drained.
+struct HipUpload {
+    tx: Option<std::sync::mpsc::Sender<(u64, Vec<(usize, usize, u64)>)>>,
+    rx: std::sync::mpsc::Receiver<u64>,
+    out: usize,
+    th: Option<std::thread::JoinHandle<()>>,
+}
+
+impl crate::backend::AsyncUpload for HipUpload {
+    fn submit(&mut self, id: u64, parts: Vec<(usize, usize, u64)>) {
+        if self.tx.as_ref().is_some_and(|t| t.send((id, parts)).is_ok()) { self.out += 1; }
+    }
+    fn done(&mut self) -> Vec<u64> {
+        let v: Vec<u64> = self.rx.try_iter().collect();
+        self.out -= v.len();
+        v
+    }
+    fn drain(&mut self) -> Vec<u64> {
+        let mut v = Vec::new();
+        while self.out > 0 {
+            let Ok(id) = self.rx.recv() else { self.out = 0; break };
+            v.push(id);
+            self.out -= 1;
+        }
+        v
+    }
+}
+
+impl Drop for HipUpload {
+    /// The queued copies finish first: they write into pools that are freed after this.
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(t) = self.th.take() { let _ = t.join(); }
+    }
+}
+
+fn upload_thread(hip: &Arc<ffi::Hip>, device: i32, rx: std::sync::mpsc::Receiver<(u64, Vec<(usize, usize, u64)>)>,
+                 done: std::sync::mpsc::Sender<u64>) -> anyhow::Result<()> {
+    const PIECE: usize = 1 << 20;
+    const NP: usize = 8;
+    hip.check(unsafe { (hip.set_device)(device) }, "hipSetDevice(upload)")?;
+    let mut st: ffi::Stream = std::ptr::null_mut();
+    hip.check(unsafe { (hip.stream_create)(&mut st, ffi::STREAM_NON_BLOCKING) }, "hipStreamCreate(upload)")?;
+    struct Stream<'a>(&'a ffi::Hip, ffi::Stream);
+    impl Drop for Stream<'_> { fn drop(&mut self) { unsafe { (self.0.stream_sync)(self.1); (self.0.stream_destroy)(self.1) }; } }
+    let st = Stream(hip, st);
+    let mut host: *mut c_void = std::ptr::null_mut();
+    hip.check(unsafe { (hip.host_malloc)(&mut host, PIECE * NP, ffi::HOST_MALLOC_PORTABLE) }, "hipHostMalloc(upload)")?;
+    let _ring = PinnedHost { hip: hip.clone(), p: host };
+    let evs = (0..NP).map(|_| Event::new(hip)).collect::<anyhow::Result<Vec<_>>>()?;
+    let mut used = [false; NP];
+    let mut k = 0;
+    while let Ok((id, parts)) = rx.recv() {
+        for (src, len, dst) in parts {
+            let s = unsafe { std::slice::from_raw_parts(src as *const u8, len) };
+            for (i, c) in s.chunks(PIECE).enumerate() {
+                if used[k] { hip.check(unsafe { (hip.event_sync)(evs[k].ev) }, "hipEventSynchronize(upload)")?; }
+                let h = unsafe { (host as *mut u8).add(k * PIECE) };
+                unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), h, c.len()) };
+                hip.check(unsafe { (hip.memcpy_async)((dst + (i * PIECE) as u64) as *mut c_void, h as *const c_void, c.len(), ffi::MEMCPY_H2D, st.1) },
+                          "hipMemcpyAsync(upload)")?;
+                evs[k].record(st.1)?;
+                used[k] = true;
+                k = (k + 1) % NP;
+            }
+            crate::weights::cold(s);
+        }
+        hip.check(unsafe { (hip.stream_sync)(st.1) }, "hipStreamSynchronize(upload)")?;
+        used = [false; NP];
+        if done.send(id).is_err() { break; }
+    }
+    Ok(())
+}
+
 struct PinnedHost { hip: Arc<ffi::Hip>, p: *mut c_void }
 
 unsafe impl Send for PinnedHost {}
@@ -1730,6 +1805,16 @@ impl Backend for Gpu {
         self.hip.check(unsafe { (self.hip.host_device_ptr)(&mut dev, host, 0) }, "hipHostGetDevicePointer(host_buf)")?;
         unsafe { std::ptr::write_bytes(host as *mut u8, 0, n) };
         Ok(Some(Buf::new(dev as u64, n, owner)))
+    }
+
+    fn async_upload(&self) -> Option<Box<dyn crate::backend::AsyncUpload>> {
+        let (tx, rx) = std::sync::mpsc::channel::<(u64, Vec<(usize, usize, u64)>)>();
+        let (dtx, drx) = std::sync::mpsc::channel::<u64>();
+        let (hip, device) = (self.hip.clone(), self.device as i32);
+        let th = std::thread::Builder::new().name("expert-upload".into()).spawn(move || {
+            if let Err(e) = upload_thread(&hip, device, rx, dtx) { crate::say!("expert upload thread: {e:#}"); }
+        }).ok()?;
+        Some(Box::new(HipUpload { tx: Some(tx), rx: drx, out: 0, th: Some(th) }))
     }
 
     fn set_vram_margin(&self, bytes: usize) { self.margin.store(bytes, std::sync::atomic::Ordering::Relaxed) }

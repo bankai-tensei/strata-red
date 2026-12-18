@@ -192,6 +192,18 @@ pub fn check_margin(bytes: usize, free: usize, margin: usize) -> anyhow::Result<
     Ok(())
 }
 
+/// Host-to-device copies on a thread and a queue of their own, beside the decode step (`Backend::async_upload`).
+pub trait AsyncUpload: Send {
+    /// Copy each (host address, bytes, device address), then let a model larger than RAM drop the host pages
+    /// (`weights::cold`). `id` comes back from `done` once every copy of it has landed in device memory. The host
+    /// ranges must stay mapped and the device ranges unused by kernels until then.
+    fn submit(&mut self, id: u64, parts: Vec<(usize, usize, u64)>);
+    /// The ids that landed since the last call.
+    fn done(&mut self) -> Vec<u64>;
+    /// Wait for every submitted id; the ones not returned before. Ids of a failed thread never come back.
+    fn drain(&mut self) -> Vec<u64>;
+}
+
 pub trait Backend: Send {
     /// "cuda", "vulkan" or "hip".
     fn name(&self) -> &'static str;
@@ -320,6 +332,8 @@ pub trait Backend: Send {
     /// saved state of each `--parallel` slot), so that it takes RAM instead of VRAM. `None` where the backend has
     /// none; the caller then allocates VRAM.
     fn host_buf(&self, _bytes: usize) -> anyhow::Result<Option<Buf>> { Ok(None) }
+    /// A copy thread for expert swaps (HIP), or None.
+    fn async_upload(&self) -> Option<Box<dyn AsyncUpload>> { None }
 
     /// Refuse, before any weight is uploaded, if a pipeline these weight types (`GpuModel`'s upload types) need would
     /// exceed the device's shared-memory limit; `verbose` also lists each checked (kernel, specialization) pair.
