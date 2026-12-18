@@ -418,8 +418,18 @@ pub(super) fn pf_chunk(chunk: usize) -> usize {
     std::env::var("STRATA_NC_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&v| v > 0).unwrap_or(chunk.min(2048))
 }
 
-/// `STRATA_NC_PF_ATTN=decode`: prefill attention through the decode kernel only (see `prefill_chunk_nc`).
-fn pf_attn_decode() -> bool { std::env::var("STRATA_NC_PF_ATTN").is_ok_and(|v| v == "decode") }
+/// `STRATA_NC_PF_EXACT=1` (or a list of `attn`, `proj`, `moe`): the prefill runs the decode path's fp32 kernels for
+/// those parts (attention: the decode kernel for every row; projections: GEMVs 16 rows a launch; routed experts: the
+/// expert GEMVs), so its logits match the token-by-token path to fp32 rounding. A parity check, not a speed path: the
+/// GEMMs take f16 inputs (about 5e-3 on the synthetic logits).
+#[derive(Clone, Copy, Default)]
+struct PfExact { attn: bool, proj: bool, moe: bool }
+fn pf_exact() -> PfExact {
+    let Ok(v) = std::env::var("STRATA_NC_PF_EXACT") else { return PfExact::default() };
+    let all = v == "1" || v == "all";
+    let has = |p: &str| all || v.split(',').any(|x| x.trim() == p);
+    PfExact { attn: has("attn"), proj: has("proj"), moe: has("moe") }
+}
 
 /// `STRATA_NC_PREFILL=0`: no prefill buffer, prompts run TMAX tokens a forward (`step_all`) as before.
 pub(super) fn pf_on() -> bool { !std::env::var("STRATA_NC_PREFILL").is_ok_and(|v| v == "0") }
@@ -460,6 +470,15 @@ impl GpuModel<'_> {
         let step_at = |r: usize| steps + 8 * r as u64;
         let x = at(lay.xs);
         let tm = self.tmax().min(TMAX).max(1);
+        let exact = pf_exact();
+        // A projection over the chunk's rows: the GEMM, or (exact) the decode GEMV 16 rows a launch.
+        let dense = |w: &GpuTensor, x: u64, xs: usize, y: u64, ys: usize| -> anyhow::Result<()> {
+            if !exact.proj { return g.gemm_dense(w, t, x, xs, y, ys, 0) }
+            for r0 in (0..t).step_by(TMAX) {
+                self.mv(w, x + (4 * r0 * xs) as u64, xs, y + (4 * r0 * ys) as u64, ys, (t - r0).min(TMAX))?;
+            }
+            Ok(())
+        };
         let mut routed: Vec<(usize, Vec<i32>)> = Vec::new();
 
         for il in self.first..self.first + self.layers.len() {
@@ -475,8 +494,8 @@ impl GpuModel<'_> {
             if let (Ffn::Moe { router, .. }, NcFfn::Moe { pre, latent_down, .. }) = (&l.ffn, &nc.ffn) {
                 g.nc_hc_read(x, hc_at(HC_MR), at(lay.r), ne, hcn, t)?;
                 g.rms_norm(at(lay.r), ne, pre.ptr, at(lay.s), ne, ne, t, eps)?;
-                g.gemm_dense(router, t, at(lay.s), ne, at(lay.rl), c.n_expert, 0)?;
-                g.gemm_dense(latent_down, t, at(lay.s), ne, at(lay.hl), lat, 0)?;
+                dense(router, at(lay.s), ne, at(lay.rl), c.n_expert)?;
+                dense(latent_down, at(lay.s), ne, at(lay.hl), lat)?;
             }
 
             let h = at(lay.h);
@@ -486,26 +505,26 @@ impl GpuModel<'_> {
                     let ch = c.ssm_channels();
                     let (kw, vw) = nc.delta_kv.as_ref().unwrap();
                     let qkvb = at(lay.qkv);
-                    g.gemm_dense(qkv, t, h, ne, qkvb, ch, 0)?;
-                    g.gemm_dense(kw, t, h, ne, qkvb + (4 * nk * dk) as u64, ch, 0)?;
-                    g.gemm_dense(vw, t, h, ne, qkvb + (4 * (1 + steps_n) * nk * dk) as u64, ch, 0)?;
-                    g.gemm_dense(gate, t, h, ne, at(lay.z), c.ssm_d_inner, 0)?;
-                    g.gemm_dense(beta, t, h, ne, at(lay.beta), steps_n * nv, 0)?;
-                    g.gemm_dense(alpha, t, h, ne, at(lay.alpha), nv, 0)?;
+                    dense(qkv, h, ne, qkvb, ch)?;
+                    dense(kw, h, ne, qkvb + (4 * nk * dk) as u64, ch)?;
+                    dense(vw, h, ne, qkvb + (4 * (1 + steps_n) * nk * dk) as u64, ch)?;
+                    dense(gate, h, ne, at(lay.z), c.ssm_d_inner)?;
+                    dense(beta, h, ne, at(lay.beta), steps_n * nv)?;
+                    dense(alpha, h, ne, at(lay.alpha), nv)?;
                     g.conv_seq(qkvb, conv[self.cur].addr(), conv_w.ptr, at(lay.y), ch, c.ssm_conv, t, 0, 0)?;
                     let scale = 1.0 / (dk as f32).sqrt();
                     g.nc_deltaprod(at(lay.y), s[self.cur].addr(), at(lay.beta), at(lay.alpha), dt_bias.ptr, a.ptr, at(lay.o),
                                    nk, nv, dk, dv, steps_n, scale, c.ssm_l2_eps, t, ch, 0, 1)?;
                     g.nc_norm_gate(at(lay.o), norm.ptr, at(lay.z), dv, t * nv, nc.norm_heads, eps, 0)?;
-                    g.gemm_dense(out, t, at(lay.o), c.ssm_d_inner, at(lay.mix), ne, 0)?;
+                    dense(out, at(lay.o), c.ssm_d_inner, at(lay.mix), ne)?;
                 }
                 Mixer::Attn { q, k: wk, v: wv, o, kc, vc, .. } => {
                     let (hd, nh, nkv) = (c.head_dim, c.n_head, c.n_head_kv_at(il).max(1));
                     let kvn = nkv * hd;
                     let (qb, kb, vb, att) = (at(lay.q), at(lay.k), at(lay.v), at(lay.att));
-                    g.gemm_dense(q, t, h, ne, qb, nh * hd, 0)?;
-                    g.gemm_dense(wk, t, h, ne, kb, kvn, 0)?;
-                    g.gemm_dense(wv, t, h, ne, vb, kvn, 0)?;
+                    dense(q, h, ne, qb, nh * hd)?;
+                    dense(wk, h, ne, kb, kvn)?;
+                    dense(wv, h, ne, vb, kvn)?;
                     let (kca, vca) = (kc[self.cur].addr(), vc[self.cur].addr());
                     g.kv_store(kb, vb, kca, vca, kvn, t, steps, hd)?;
                     let scale = 1.0 / (hd as f32).sqrt();
@@ -515,22 +534,22 @@ impl GpuModel<'_> {
                         Some(dsa) => {
                             let (di, dn, top) = (c.idx_head_dim, c.idx_n_head, c.idx_top_k);
                             let ik = dsa.ik[self.cur].addr();
-                            g.gemm_dense(&dsa.k, t, h, ne, at(lay.nik), di, 0)?;
+                            dense(&dsa.k, h, ne, at(lay.nik), di)?;
                             g.nc_dsa_key(at(lay.nik), dsa.kn_w.ptr, dsa.kn_b.ptr, ik, steps, di, t, c.ln_eps, 0)?;
-                            let dense = top.saturating_sub(pos0).min(t);
-                            if dense < t {
+                            let n_dense = top.saturating_sub(pos0).min(t);
+                            if n_dense < t {
                                 // Only rows past top_k select (their query side of the indexer).
                                 g.nc_layer_norm(h, ne, dsa.qn_w.ptr, dsa.qn_b.ptr, at(lay.nqn), ne, ne, t, c.ln_eps)?;
-                                g.gemm_dense(&dsa.qb, t, at(lay.nqn), ne, at(lay.niq), dn * di, 0)?;
-                                g.gemm_dense(&dsa.proj, t, h, ne, at(lay.niw), dn, 0)?;
+                                dense(&dsa.qb, at(lay.nqn), ne, at(lay.niq), dn * di)?;
+                                dense(&dsa.proj, h, ne, at(lay.niw), dn)?;
                             }
-                            dense
+                            n_dense
                         }
                         None => t,
                     };
-                    // The dense rows take the causal prefill kernel (f16 tiles), unless STRATA_NC_PF_ATTN=decode: then every
-                    // row runs the decode kernel TMAX rows at a time, as `step_all` does (fp32, for parity checks).
-                    let flash = if pf_attn_decode() { 0 } else { dense_rows };
+                    // The dense rows take the causal prefill kernel (f16 tiles), unless exact: then every row runs the
+                    // decode kernel TMAX rows at a time, as `step_all` does.
+                    let flash = if exact.attn { 0 } else { dense_rows };
                     if flash > 0 {
                         g.attn_prefill_m_at(qb, kca, vca, 0, att, steps, flash, nh, nkv, hd, scale, 0, 0, 0, 0, pos0)?;
                     }
@@ -554,7 +573,7 @@ impl GpuModel<'_> {
                                         super::gq_min(pos0 + r0, n), n, 0, sel, sst, 0, 0)?;
                         r0 += n;
                     }
-                    g.gemm_dense(o, t, att, nh * hd, at(lay.mix), ne, 0)?;
+                    dense(o, att, nh * hd, at(lay.mix), ne)?;
                 }
             }
             g.nc_hc_write(x, hc_at(HC_AM), hc_at(HC_AW), at(lay.mix), 0, ne, hcn, t)?;
@@ -565,9 +584,9 @@ impl GpuModel<'_> {
             let clamp = c.relu2_clamp;
             // up -> clamped relu^2 -> down of every row into `y`.
             let relu2 = |up: &GpuTensor, down: &GpuTensor, y: u64| -> anyhow::Result<()> {
-                g.gemm_dense(up, t, h, ne, at(lay.up), up.rows, 0)?;
+                dense(up, h, ne, at(lay.up), up.rows)?;
                 g.nc_relu2(at(lay.up), t * up.rows, clamp)?;
-                g.gemm_dense(down, t, at(lay.up), up.rows, y, ne, 0)
+                dense(down, at(lay.up), up.rows, y, ne)
             };
             match &nc.ffn {
                 NcFfn::None => unreachable!(),
@@ -582,10 +601,10 @@ impl GpuModel<'_> {
                     let table = self.cache.as_ref().unwrap().layer(il).context("NemoChonk: a MoE block without its expert cache")?.table_dev.addr();
                     g.nc_moe_route(at(lay.rl), c.n_expert, k, c.expert_weights_scale, table, at(lay.ids), at(lay.wts), at(lay.slots),
                                    at(lay.wh), at(lay.hl), 0, lat, 0, steps, t, 0, 0, 0, bias, space)?;
-                    routed.push((il, self.moe_chunk_nc(il, t, &lay)?));
+                    routed.push((il, self.moe_chunk_nc(il, t, &lay, exact.moe)?));
                     let g = &self.gpu;
                     g.rms_norm(at(lay.yl), lat, routed_norm.ptr, at(lay.yn), lat, lat, t, eps)?;
-                    g.gemm_dense(latent_up, t, at(lay.yn), lat, at(lay.y2), ne, 0)?;
+                    dense(latent_up, at(lay.yn), lat, at(lay.y2), ne)?;
                     g.nc_hc_write(x, hc_at(HC_FM), hc_at(HC_FW), at(lay.y2), if shared.is_some() { at(lay.y1) } else { 0 }, ne, hcn, t)?;
                 }
             }
@@ -602,7 +621,7 @@ impl GpuModel<'_> {
 
     /// The routed experts of block `il` over `t` rows: ids and weights from `nc_moe_route` (in the slab), the experts'
     /// rows grouped and run as grouped GEMMs, the weighted sum into `yl` (latent width).
-    fn moe_chunk_nc(&self, il: usize, t: usize, lay: &PfLay) -> anyhow::Result<Vec<i32>> {
+    fn moe_chunk_nc(&self, il: usize, t: usize, lay: &PfLay, exact: bool) -> anyhow::Result<Vec<i32>> {
         let c = &self.m.cfg;
         let (k, lat, ne_x) = (c.n_expert_used, c.moe_latent, c.n_expert);
         let pf = self.pf.as_ref().unwrap();
@@ -693,11 +712,43 @@ impl GpuModel<'_> {
                     i += n;
                 }
             }
+            if exact {
+                // The decode path's expert GEMVs, one output row per (token, expert) entry: the group's entries get
+                // their slot (a cache slot, or the index in the staging buffer), the others -1 (skipped).
+                let (ubase, ustride, dbase, dstride) =
+                    if gi < n_res_groups { (wu, su, wd, sd) } else { (sp, ub, sp + (per * ub) as u64, db) };
+                let mut sl = vec![-1i32; t * k];
+                for (i, &(e, _, _)) in v.iter().enumerate() {
+                    let s = if gi < n_res_groups { cache.slot(il, e) } else { i as i32 };
+                    for (j, &id) in ids.iter().enumerate() { if id as usize == e { sl[j] = s; } }
+                }
+                g.put(&sl, &pf.slab, lay.slots)?;
+                let n = t * k;
+                // At most 8192 entries a launch (the grid's y), a whole number of tokens each.
+                let step = (8192 / k).max(1) * k;
+                for e0 in (0..n).step_by(step) {
+                    let m = (n - e0).min(step);
+                    g.moe_gemv(mu.ty, mu.rows, mu.cols, ubase, ustride, at(lay.slots) + 4 * e0 as u64, m, at(lay.hl) + (4 * (e0 / k) * lat) as u64, lat, k,
+                               ge + (4 * e0 * ffe) as u64, None, 0)?;
+                }
+                // relu^2 over every entry: the earlier groups' rows are already through their down GEMV.
+                g.nc_relu2(ge, n * ffe, c.relu2_clamp)?;
+                for e0 in (0..n).step_by(step) {
+                    let m = (n - e0).min(step);
+                    g.moe_gemv(md.ty, md.rows, md.cols, dbase, dstride, at(lay.slots) + 4 * e0 as u64, m, ge + (4 * e0 * ffe) as u64, ffe, 1,
+                               ye + (4 * e0 * lat) as u64, None, 0)?;
+                }
+                continue;
+            }
             let rows = hi - lo;
             g.gemm_grouped(mu.ty, mu.rows, mu.cols, tp(*us), &tiles[2 * us..2 * (us + un)], at(lay.hl), lat, t, xr, ge, ffe, 0)?;
             g.nc_relu2(ge + (4 * lo * ffe) as u64, rows * ffe, c.relu2_clamp)?;
             g.gemm_grouped(md.ty, md.rows, md.cols, tp(*ds), &tiles[2 * ds..2 * (ds + dn)], ge + (4 * lo * ffe) as u64, ffe, rows, 0,
                            ye + (4 * lo * lat) as u64, lat, 0)?;
+        }
+        if exact {
+            let id: Vec<i32> = (0..(t * k) as i32).collect();
+            g.put(&id, &pf.slab, lay.inv)?;
         }
         g.nc_zero(at(lay.yl), lat, t)?;
         g.moe_combine_seq(at(lay.yl), ye, at(lay.wts), at(lay.inv), k, 0, 0, lat, t)?;
