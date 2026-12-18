@@ -470,12 +470,18 @@ static PF_PREFETCH: std::sync::OnceLock<std::sync::Mutex<crate::weights::Prefetc
 fn pf_prefetch_on() -> bool { !std::env::var("STRATA_NC_PF_PREFETCH").is_ok_and(|v| v == "0") }
 
 #[derive(Clone, Copy, Default)]
-struct PfExact { attn: bool, proj: bool, moe: bool }
+struct PfExact { attn: bool, proj: bool, moe: bool, noflash: bool }
+
+/// Rows a selection block of the prefill attention scores, selects and gathers at once (`ncpfsc`: rows * ctx floats).
+const PF_SEL_ROWS: usize = 128;
+/// `STRATA_NC_PF_GATHER=0`: rows past top_k attend through the decode kernel TMAX rows at a time instead.
+fn pf_gather_on() -> bool { !std::env::var("STRATA_NC_PF_GATHER").is_ok_and(|v| v == "0") }
 fn pf_exact() -> PfExact {
     let Ok(v) = std::env::var("STRATA_NC_PF_EXACT") else { return PfExact::default() };
     let all = v == "1" || v == "all";
     let has = |p: &str| all || v.split(',').any(|x| x.trim() == p);
-    PfExact { attn: has("attn"), proj: has("proj"), moe: has("moe") }
+    // `noflash` is a test switch, not part of `all`.
+    PfExact { attn: has("attn"), proj: has("proj"), moe: has("moe"), noflash: v.split(',').any(|x| x.trim() == "noflash") }
 }
 
 /// `STRATA_NC_PREFILL=0`: no prefill buffer, prompts run TMAX tokens a forward (`step_all`) as before.
@@ -485,6 +491,16 @@ impl GpuModel<'_> {
     /// One prompt chunk of the current slot through every NemoChonk block (see above). Leaves the last row's streams in
     /// row 0 of `x` and moves the position.
     pub(super) fn prefill_chunk_nc(&mut self, toks: &[u32]) -> anyhow::Result<()> {
+        // The selection block buffers of the gather attention, on first use (only with an indexer).
+        if self.m.cfg.idx_top_k > 0 && pf_gather_on() && !self.bufs.contains_key("ncpfsel") {
+            let (top, ctx) = (self.m.cfg.idx_top_k, self.ctx);
+            let sc = self.gpu.zeros::<f32>(PF_SEL_ROWS * ctx)?;
+            let sl = self.gpu.zeros::<i32>(PF_SEL_ROWS * (1 + top))?;
+            let hp = self.gpu.zeros::<i32>(PF_SEL_ROWS * top)?;
+            self.bufs.insert("ncpfsc", sc);
+            self.bufs.insert("ncpfsel", sl);
+            self.bufs.insert("ncpfheap", hp);
+        }
         let c = &self.m.cfg;
         let t = toks.len();
         let pf = self.pf.as_ref().context("NemoChonk prefill without its buffer")?;
@@ -588,8 +604,9 @@ impl GpuModel<'_> {
                             dense(&dsa.k, h, ne, at(lay.nik), di)?;
                             g.nc_dsa_key(at(lay.nik), dsa.kn_w.ptr, dsa.kn_b.ptr, ik, steps, di, t, c.ln_eps, 0)?;
                             let n_dense = top.saturating_sub(pos0).min(t);
-                            if n_dense < t {
-                                // Only rows past top_k select (their query side of the indexer).
+                            // Rows the flash kernel does not take select their cells (the query side of the indexer).
+                            let flash_rows = if exact.attn || exact.noflash { 0 } else { n_dense };
+                            if flash_rows < t {
                                 g.nc_layer_norm(h, ne, dsa.qn_w.ptr, dsa.qn_b.ptr, at(lay.nqn), ne, ne, t, c.ln_eps)?;
                                 dense(&dsa.qb, at(lay.nqn), ne, at(lay.niq), dn * di)?;
                                 dense(&dsa.proj, h, ne, at(lay.niw), dn)?;
@@ -598,30 +615,39 @@ impl GpuModel<'_> {
                         }
                         None => t,
                     };
-                    // The dense rows take the causal prefill kernel (f16 tiles), unless exact: then every row runs the
-                    // decode kernel TMAX rows at a time, as `step_all` does.
-                    let flash = if exact.attn { 0 } else { dense_rows };
+                    // The dense rows take the causal prefill kernel (f16 tiles); the others select their cells and
+                    // attend them with the gather kernel, PF_SEL_ROWS rows a launch. Exact (`attn`): every row runs the
+                    // decode kernel TMAX rows at a time, as `step_all` does; `noflash`: the dense rows go through the
+                    // selection too (all cells), for checking the gather alone.
+                    let flash = if exact.attn || exact.noflash { 0 } else { dense_rows };
                     if flash > 0 {
                         g.attn_prefill_m_at(qb, kca, vca, 0, att, steps, flash, nh, nkv, hd, scale, 0, 0, 0, 0, pos0)?;
                     }
                     let p = |n: &str| self.bufs[n].addr();
+                    let gather = !exact.attn && nc.dsa.is_some() && pf_gather_on() && self.bufs.contains_key("ncpfsel")
+                        && g.has_qsa_gather() && crate::cuda::attn_prefill_gather_fits(nh, nkv, hd);
                     let mut r0 = flash;
                     while r0 < t {
-                        let n = (t - r0).min(tm);
+                        let n = (t - r0).min(if gather { PF_SEL_ROWS } else { tm });
                         let st = step_at(r0);
                         let (sel, sst) = match &nc.dsa {
-                            Some(dsa) if r0 + n > dense_rows => {
+                            Some(dsa) if gather || r0 + n > dense_rows => {
                                 let (di, dn, top) = (c.idx_head_dim, c.idx_n_head, c.idx_top_k);
                                 let wsc = 1.0 / ((di * dn) as f32).sqrt();
+                                let (sc, sl, hp) = if gather { (p("ncpfsc"), p("ncpfsel"), p("ncpfheap")) } else { (p("ncsc"), p("ncsel"), p("ncheap")) };
                                 g.nc_dsa_score(at(lay.niq) + (4 * r0 * dn * di) as u64, at(lay.niw) + (4 * r0 * dn) as u64, dsa.ik[self.cur].addr(),
-                                               p("ncsc"), st, dn, wsc, self.ctx, top, n, self.ctx, 0)?;
-                                g.nc_dsa_select(p("ncsc"), p("ncsel"), p("ncheap"), st, self.ctx, top, 1 + top, n, false)?;
-                                (p("ncsel"), 1 + top)
+                                               sc, st, dn, wsc, self.ctx, top, n, self.ctx, 0)?;
+                                g.nc_dsa_select(sc, sl, hp, st, self.ctx, top, 1 + top, n, false)?;
+                                (sl, 1 + top)
                             }
                             _ => (0, 0),
                         };
-                        g.attn_decode_q(qb + (4 * r0 * nh * hd) as u64, kca, vca, 0, att + (4 * r0 * nh * hd) as u64, p("attp"), st, nh, nkv, hd, scale,
-                                        super::gq_min(pos0 + r0, n), n, 0, sel, sst, 0, 0)?;
+                        let (qr, ar) = (qb + (4 * r0 * nh * hd) as u64, att + (4 * r0 * nh * hd) as u64);
+                        if gather {
+                            g.attn_prefill_gather(qr, kca, vca, 0, ar, st, n, nh, nkv, hd, scale, sel, sst)?;
+                        } else {
+                            g.attn_decode_q(qr, kca, vca, 0, ar, p("attp"), st, nh, nkv, hd, scale, super::gq_min(pos0 + r0, n), n, 0, sel, sst, 0, 0)?;
+                        }
                         r0 += n;
                     }
                     dense(o, att, nh * hd, at(lay.mix), ne)?;
