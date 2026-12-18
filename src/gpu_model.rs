@@ -828,6 +828,9 @@ pub struct GpuModel<'a> {
     pub tokens: usize,
     /// `moe_route` calls that wrote the mailbox (a GPU mailbox write) and `routing()` calls that read it back.
     pub mailbox_writes: std::cell::Cell<usize>,
+    /// NemoChonk: the layer (or `usize::MAX`, the head) whose stream reads and norms the previous block's write already
+    /// ran (`nc_hc_rwn`), so it skips them. Set and taken while a forward is queued.
+    nc_pre: std::cell::Cell<usize>,
     pub mailbox_reads: std::cell::Cell<usize>,
     /// Last token's routing ids of each layer, the next token's prefetch prediction (`STRATA_MOE_PREFETCH=1`).
     pids: Option<Buf>,
@@ -1104,6 +1107,8 @@ impl<'a> GpuModel<'a> {
     pub(crate) fn load_part_snap(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, auto: Option<(usize, usize)>, snap: bool) -> anyhow::Result<GpuModel<'a>> {
         ensure!((1..=255).contains(&ns), "--parallel {ns}: 1 to 255 slots");
         if m.cfg.hc_static { nemochonk::check(m, &*gpu, k)?; }
+        // NemoChonk's single-token GEMVs (Q3_K mostly) run faster one row a warp (`STRATA_NC_RPW=0`: the usual rule).
+        gpu.set_gemv_one_row(m.cfg.hc_static && !std::env::var("STRATA_NC_RPW").is_ok_and(|v| v == "0"));
         if m.cfg.arch == "minicpm5_moe" {
             ensure!(gpu.name() == "cuda", "MiniCPM5 GPU execution currently requires CUDA");
             ensure!(k == 0 || m.cfg.dflash.is_some(), "MiniCPM5 speculation currently supports only the DFlash draft model; MTP (--mtp without --draft-model) is not implemented");
@@ -1220,7 +1225,12 @@ impl<'a> GpuModel<'a> {
         let load_layer = |il: usize, kind: LayerKind| -> anyhow::Result<Layer> {
             if c.hc_static {
                 let kvb = |v: bool| kv_alloc(gpu.as_ref(), il, if v { gpu.kv_words_v(kv0 * kv, c.head_dim) } else { gpu.kv_words(kv0 * kv, c.head_dim) } * 2);
-                return nemochonk::load_layer(m, gpu.as_ref(), &lt, il, kind, ns, ctx, &kvb);
+                // The DeltaProduct's input projections back to back, for one GEMV over all of them.
+                let cat = |il: usize, names: &[&str]| -> anyhow::Result<Option<(GpuTensor, Vec<GpuTensor>)>> {
+                    let ts = names.iter().map(|s| m.w.layer(il, s)).collect::<anyhow::Result<Vec<_>>>()?;
+                    arena.upload_cat(&*gpu, &ts)
+                };
+                return nemochonk::load_layer(m, gpu.as_ref(), &lt, &cat, il, kind, ns, ctx, &kvb);
             }
             let mixer = if kind == LayerKind::Delta {
                 Mixer::Delta {
@@ -1920,7 +1930,7 @@ impl<'a> GpuModel<'a> {
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), nc_pre: std::cell::Cell::new(usize::MAX - 1), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tab, row_tab_slots: Vec::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })

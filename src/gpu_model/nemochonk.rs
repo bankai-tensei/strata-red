@@ -45,11 +45,25 @@ pub(super) struct NcLayer {
     attn_norm: GpuTensor,
     ffn_norm: Option<GpuTensor>,
     delta_kv: Option<(GpuTensor, GpuTensor)>,
+    /// gate, beta, alpha, q, k and v in runs of one type, each run's rows back to back in one tensor (empty: no run
+    /// joins two). One GEMV a run fills `delta_in_offsets`' layout of "ncin".
+    delta_in: Vec<GpuTensor>,
     /// Heads the DeltaProduct's `ssm_norm` covers (1: one weight shared by all heads).
     norm_heads: usize,
     pub(super) dsa: Option<NcDsa>,
     ffn: NcFfn,
 }
+
+/// `load_layer`'s concatenating upload (`arena::WeightArena::upload_cat` of a block's tensors by name).
+pub(super) type CatUpload<'a> = dyn Fn(usize, &[&str]) -> anyhow::Result<Option<(GpuTensor, Vec<GpuTensor>)>> + 'a;
+
+/// Float offsets in "ncin" of gate (z), beta, alpha and q k v: the joined Delta projections' rows in that order.
+fn delta_in_offsets(c: &crate::config::ModelConfig) -> [usize; 4] {
+    let (di, nv, steps) = (c.ssm_d_inner, c.ssm_dt_rank, c.ssm_steps.max(1));
+    [0, di, di + steps * nv, di + (steps + 1) * nv]
+}
+
+fn delta_cat_on() -> bool { !std::env::var("STRATA_NC_DELTA_CAT").is_ok_and(|v| v == "0") }
 
 /// What the GPU path takes; the rest stays on the CPU (`--gpu` left out).
 pub(super) fn check(m: &Model, gpu: &dyn Backend, k: usize) -> anyhow::Result<()> {
@@ -73,8 +87,8 @@ pub(super) fn check(m: &Model, gpu: &dyn Backend, k: usize) -> anyhow::Result<()
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn load_layer(m: &Model, gpu: &dyn Backend, lt: &dyn Fn(usize, &str) -> anyhow::Result<GpuTensor>, il: usize, kind: LayerKind,
-                         ns: usize, ctx: usize, kvb: &dyn Fn(bool) -> anyhow::Result<Buf>) -> anyhow::Result<Layer> {
+pub(super) fn load_layer(m: &Model, gpu: &dyn Backend, lt: &dyn Fn(usize, &str) -> anyhow::Result<GpuTensor>, cat: &CatUpload, il: usize,
+                         kind: LayerKind, ns: usize, ctx: usize, kvb: &dyn Fn(bool) -> anyhow::Result<Buf>) -> anyhow::Result<Layer> {
     let c = &m.cfg;
     let t = |s: &str| lt(il, s);
     let fk = c.ffn_kind(il);
@@ -98,19 +112,42 @@ pub(super) fn load_layer(m: &Model, gpu: &dyn Backend, lt: &dyn Fn(usize, &str) 
     let hc = gpu.zeros::<f32>(HC_LEN)?;
     gpu.put(&co, &hc, 0)?;
 
+    let mut delta_in = Vec::new();
     let (mixer, delta_kv, norm_heads, dsa) = if kind == LayerKind::Delta {
         let ch = c.ssm_channels();
         let (dk, nv, dv) = (c.ssm_d_state, c.ssm_dt_rank, c.ssm_dv());
         let norm_len = m.w.layer(il, "ssm_norm.weight")?.to_f32().len();
         ensure!(norm_len == dv || norm_len == nv * dv, "blk.{il}.ssm_norm.weight: {norm_len} values");
+        // The input projections in the order of their outputs in "ncin" (gate, beta, alpha, then q k v as the conv reads
+        // them), each run of one type uploaded back to back as one tensor (`STRATA_NC_DELTA_CAT=0`: one tensor each).
+        const IN: [&str; 6] = ["attn_gate.weight", "ssm_beta.weight", "ssm_alpha.weight", "attn_q.weight", "attn_k.weight", "attn_v.weight"];
+        let mut v = Vec::with_capacity(6);
+        let mut runs = Vec::new();
+        let mut i = 0;
+        while i < IN.len() {
+            let ty = m.w.layer(il, IN[i])?.ty;
+            let mut j = i + 1;
+            while j < IN.len() && m.w.layer(il, IN[j])?.ty == ty { j += 1; }
+            match if delta_cat_on() && j - i > 1 { cat(il, &IN[i..j])? } else { None } {
+                Some((all, views)) => { runs.push(all); v.extend(views); }
+                None => for s in &IN[i..j] {
+                    let one = t(s)?;
+                    runs.push(one.clone());
+                    v.push(one);
+                },
+            }
+            i = j;
+        }
+        if runs.len() < IN.len() { delta_in = runs; }
+        let (wv, wk, wq, alpha, beta, gate) = (v.pop().unwrap(), v.pop().unwrap(), v.pop().unwrap(), v.pop().unwrap(), v.pop().unwrap(), v.pop().unwrap());
         let mixer = Mixer::Delta {
-            qkv: t("attn_q.weight")?, gate: t("attn_gate.weight")?, beta: t("ssm_beta.weight")?, alpha: t("ssm_alpha.weight")?,
+            qkv: wq, gate, beta, alpha,
             dt_bias: t("ssm_dt.bias")?, a: t("ssm_a")?, conv_w: t("ssm_conv1d.weight")?, norm: t("ssm_norm.weight")?, out: t("ssm_out.weight")?,
             conv: (0..ns).map(|_| gpu.zeros::<f32>((c.ssm_conv - 1) * ch)).collect::<anyhow::Result<_>>()?,
             s: (0..ns).map(|_| gpu.zeros::<f32>(nv * dv * dk)).collect::<anyhow::Result<_>>()?,
             snap: None,
         };
-        (mixer, Some((t("attn_k.weight")?, t("attn_v.weight")?)), norm_len / dv, None)
+        (mixer, Some((wk, wv)), norm_len / dv, None)
     } else {
         let mixer = Mixer::Attn {
             q: t("attn_q.weight")?, k: t("attn_k.weight")?, v: t("attn_v.weight")?, qn: None, kn: None, gate: None, o: t("attn_output.weight")?,
@@ -140,7 +177,7 @@ pub(super) fn load_layer(m: &Model, gpu: &dyn Backend, lt: &dyn Fn(usize, &str) 
              Some(t("ffn_norm.weight")?))
         }
     };
-    let nc = NcLayer { hc, attn_norm: t("attn_norm.weight")?, ffn_norm, delta_kv, norm_heads, dsa, ffn: nf };
+    let nc = NcLayer { hc, attn_norm: t("attn_norm.weight")?, ffn_norm, delta_kv, delta_in, norm_heads, dsa, ffn: nf };
     Ok(Layer { attn_norm: None, post_norm: None, hc: None, mhc: None, ple: None, mixer, ffn, nc: Some(Box::new(nc)) })
 }
 
@@ -165,7 +202,7 @@ pub(super) fn scratch_sizes(m: &Model) -> Vec<(&'static str, usize)> {
     let sh = rows_max(m, "ffn_up_shexp.weight").max(1);
     let (di, dn) = (c.idx_head_dim.max(1), c.idx_n_head.max(1));
     vec![
-        ("ncr", ne), ("ncs", ne), ("ncsq", ne * 9 / 32), ("ncb", c.ssm_steps.max(1) * c.ssm_dt_rank.max(1)),
+        ("ncr", ne), ("ncin", c.ssm_channels() + delta_in_offsets(c)[3]), ("ncs", ne), ("ncsq", ne * 9 / 32), ("ncb", c.ssm_steps.max(1) * c.ssm_dt_rank.max(1)),
         ("hl", lat), ("hlq", lat * 9 / 32), ("ncu", ff), ("ncuq", ff * 9 / 32), ("ncyl", lat), ("ncyn", lat), ("ncynq", lat * 9 / 32),
         ("ncy1", ne), ("ncy2", ne), ("ncsh", sh), ("ncshq", sh * 9 / 32),
         ("nik", di), ("niq", dn * di), ("nqn", ne), ("niw", dn),
@@ -198,8 +235,67 @@ impl GpuModel<'_> {
     pub(super) fn head_nc(&self, on: &GpuTensor, nt: usize) -> anyhow::Result<()> {
         let c = &self.m.cfg;
         let p = |n: &str| self.bufs[n].addr();
+        // The last block's write already read and normed the streams for the head.
+        if self.nc_pre.replace(usize::MAX - 1) == usize::MAX { return Ok(()) }
+        if self.gpu.nc_hc_rwn(self.x.addr(), c.n_embd, c.hc_n, None, [p("nchead"), on.ptr, p("h"), p("hq")], [0; 4], (0, 0), nt, c.eps)? { return Ok(()) }
         self.gpu.nc_hc_read(self.x.addr(), p("nchead"), p("ncr"), c.n_embd, c.hc_n, nt)?;
         self.gpu.rms_norm_q(p("ncr"), c.n_embd, on.ptr, p("h"), c.n_embd, c.n_embd, nt, c.eps, p("hq"), 0)
+    }
+
+    /// The stream reads that open block `il`: the mixer's (attn_norm into h / hq) and, in a MoE block, the shortcut's
+    /// (the pre-expert norm into ncs / ncsq) with its combine row to zero.
+    fn nc_reads(&self, nc: &NcLayer) -> ([u64; 4], [u64; 4], (u64, usize)) {
+        let p = |n: &str| self.bufs[n].addr();
+        let at = |o: usize| nc.hc.addr() + 4 * o as u64;
+        let set0 = [at(HC_AR), nc.attn_norm.ptr, p("h"), p("hq")];
+        match &nc.ffn {
+            NcFfn::Moe { pre, .. } => (set0, [at(HC_MR), pre.ptr, p("ncs"), p("ncsq")], (p("ncyl"), self.m.cfg.moe_latent)),
+            _ => (set0, [0; 4], (0, 0)),
+        }
+    }
+
+    /// Block `il`'s last stream write (`nc_hc_write`'s mix, w, u, u2) in one launch with whatever reads the streams
+    /// next: the next block's opening reads (`nc_reads`) or the head's. The plain write where that is not available.
+    fn nc_write_next(&self, il: usize, wr: [u64; 4], nt: usize) -> anyhow::Result<()> {
+        let c = &self.m.cfg;
+        let (g, x) = (&self.gpu, self.x.addr());
+        let li = il - self.first;
+        let next = match self.layers.get(li + 1) {
+            Some(l) => l.nc.as_ref().map(|nc| (il + 1, self.nc_reads(nc))),
+            None if self.output.is_some() => match (&self.output_norm, self.bufs.get("nchead")) {
+                (Some(on), Some(hd)) => Some((usize::MAX, ([hd.addr(), on.ptr, self.bufs["h"].addr(), self.bufs["hq"].addr()], [0; 4], (0, 0)))),
+                _ => None,
+            },
+            None => None,
+        };
+        if let Some((to, (s0, s1, z))) = next {
+            if g.nc_hc_rwn(x, c.n_embd, c.hc_n, Some(wr), s0, s1, z, nt, c.eps)? { self.nc_pre.set(to); return Ok(()) }
+        }
+        g.nc_hc_write(x, wr[0], wr[1], wr[2], wr[3], c.n_embd, c.hc_n, nt)
+    }
+
+    /// The routed experts of MoE block `il` after its route: up, clamped relu^2, down and the weighted combine at the
+    /// latent width (the CPU worker's rows joined there), the routed norm and the latent up projection into "ncy2".
+    /// `zeroed`: the block's opening `nc_hc_rwn` cleared the combine row already.
+    fn nc_routed(&self, il: usize, nc: &NcLayer, nt: usize, zeroed: bool) -> anyhow::Result<()> {
+        let NcFfn::Moe { latent_up, routed_norm, .. } = &nc.ffn else { return Ok(()) };
+        let c = &self.m.cfg;
+        let (g, eps, ne, lat, k) = (&self.gpu, c.eps, c.n_embd, c.moe_latent, c.n_expert_used);
+        let p = |n: &str| self.bufs[n].addr();
+        let step = self.step_buf.addr();
+        let cache = self.cache.as_ref().unwrap();
+        let lx = cache.layer(il).unwrap();
+        let [_, mu, md] = lx.mats;
+        let [_, (wu, su), (wd, sd)] = cache.mat_addrs(lx);
+        let (kt, slots) = (nt * k, self.slots.addr());
+        let w = self.worker.as_ref().unwrap();
+        let mb = self.nc_mailbox(il);
+        g.moe_gemv(mu.ty, mu.rows, mu.cols, wu, su, slots, kt, p("hl"), lat, k, p("ncu"), None, p("hlq"))?;
+        let dq = g.nc_relu2_q(p("ncu"), mu.rows, kt, c.relu2_clamp, if md.ty.float_x() { 0 } else { p("ncuq") })?;
+        if !zeroed { g.nc_zero(p("ncyl"), lat, nt)?; }
+        g.moe_down_combine(md.ty, md.rows, md.cols, wd, sd, slots, k, p("ncu"), p("ye"), dq, p("ncyl"), p("wh"), 0, 0, mb, w.layout.y, step, nt)?;
+        g.rms_norm_q(p("ncyl"), lat, routed_norm.ptr, p("ncyn"), lat, lat, nt, eps, p("ncynq"), 0)?;
+        g.gemvq(latent_up, p("ncyn"), lat, p("ncynq"), p("ncy2"), ne, nt)
     }
 
     /// The mailbox of block `il` (0 on the fast path: every expert in VRAM).
@@ -225,13 +321,23 @@ impl GpuModel<'_> {
         let lat = c.moe_latent;
         let k = c.n_expert_used;
 
-        g.nc_hc_read(x, at(HC_AR), p("ncr"), ne, hcn, nt)?;
-        g.rms_norm_q(p("ncr"), ne, nc.attn_norm.ptr, p("h"), ne, ne, nt, eps, p("hq"), 0)?;
+        // The mixer's read and norm, and a MoE block's shortcut read and norm (and the zeroed combine row), in one launch
+        // where the backend has it; the previous block's write may have run them already (`nc_write_next`).
+        let fused = self.nc_pre.replace(usize::MAX - 1) == il || {
+            let (set0, set1, z) = self.nc_reads(nc);
+            g.nc_hc_rwn(x, ne, hcn, None, set0, set1, z, nt, eps)?
+        };
+        if !fused {
+            g.nc_hc_read(x, at(HC_AR), p("ncr"), ne, hcn, nt)?;
+            g.rms_norm_q(p("ncr"), ne, nc.attn_norm.ptr, p("h"), ne, ne, nt, eps, p("hq"), 0)?;
+        }
 
         // The MoE's shortcut read, router, latent down projection and route, before the mixer.
         if let (Ffn::Moe { router, bias, .. }, NcFfn::Moe { pre, latent_down, .. }) = (&l.ffn, &nc.ffn) {
-            g.nc_hc_read(x, at(HC_MR), p("ncr"), ne, hcn, nt)?;
-            g.rms_norm_q(p("ncr"), ne, pre.ptr, p("ncs"), ne, ne, nt, eps, p("ncsq"), 0)?;
+            if !fused {
+                g.nc_hc_read(x, at(HC_MR), p("ncr"), ne, hcn, nt)?;
+                g.rms_norm_q(p("ncr"), ne, pre.ptr, p("ncs"), ne, ne, nt, eps, p("ncsq"), 0)?;
+            }
             g.gemvq(router, p("ncs"), ne, p("ncsq"), p("rl"), c.n_expert, nt)?;
             g.gemvq(latent_down, p("ncs"), ne, p("ncsq"), p("hl"), lat, nt)?;
             g.quant_xq(p("hl"), lat, lat, nt, p("hlq"))?;
@@ -250,27 +356,45 @@ impl GpuModel<'_> {
                 let ch = c.ssm_channels();
                 let (kw, vw) = nc.delta_kv.as_ref().unwrap();
                 let (h, hq) = (p("h"), p("hq"));
-                g.gemvq(qkv, h, ne, hq, p("qkv"), ch, nt)?;
-                g.gemvq(kw, h, ne, hq, p("qkv") + (4 * nk * dk) as u64, ch, nt)?;
-                g.gemvq(vw, h, ne, hq, p("qkv") + (4 * (1 + steps) * nk * dk) as u64, ch, nt)?;
-                g.gemvq(gate, h, ne, hq, p("z"), c.ssm_d_inner, nt)?;
-                g.gemvq(beta, h, ne, hq, p("ncb"), steps * nv, nt)?;
-                g.gemvq(alpha, h, ne, hq, p("g"), nv, nt)?;
+                // One token: the joined projections in one GEMV, their outputs back to back in "ncin" (q k v as the
+                // conv reads them, then z, beta, alpha). More tokens keep the per-tensor outputs and strides.
+                let (pqkv, pz, pb, pg) = match &nc.delta_in {
+                    runs if nt == 1 && !runs.is_empty() => {
+                        let o = p("ncin");
+                        let mut at = o;
+                        for r in runs {
+                            g.gemvq(r, h, ne, hq, at, r.rows, 1)?;
+                            at += 4 * r.rows as u64;
+                        }
+                        let [z, b, a, q] = delta_in_offsets(c).map(|f| o + 4 * f as u64);
+                        ensure!(at == q + 4 * ch as u64, "NemoChonk: the joined Delta projections do not cover ncin");
+                        (q, z, b, a)
+                    }
+                    _ => {
+                        g.gemvq(qkv, h, ne, hq, p("qkv"), ch, nt)?;
+                        g.gemvq(kw, h, ne, hq, p("qkv") + (4 * nk * dk) as u64, ch, nt)?;
+                        g.gemvq(vw, h, ne, hq, p("qkv") + (4 * (1 + steps) * nk * dk) as u64, ch, nt)?;
+                        g.gemvq(gate, h, ne, hq, p("z"), c.ssm_d_inner, nt)?;
+                        g.gemvq(beta, h, ne, hq, p("ncb"), steps * nv, nt)?;
+                        g.gemvq(alpha, h, ne, hq, p("g"), nv, nt)?;
+                        (p("qkv"), p("z"), p("ncb"), p("g"))
+                    }
+                };
                 if rows {
                     let st: Vec<u64> = self.rows.iter().map(|&(sl, _)| conv[sl].addr()).collect();
-                    g.conv_silu_rows_nn(p("qkv"), tab, &st, conv_w.ptr, p("y"), ch, c.ssm_conv, 0, eps)?;
+                    g.conv_silu_rows_nn(pqkv, tab, &st, conv_w.ptr, p("y"), ch, c.ssm_conv, 0, eps)?;
                 } else if nt == 1 {
-                    g.conv_silu(p("qkv"), conv[self.cur].addr(), conv_w.ptr, p("y"), ch, c.ssm_conv, 0, eps)?;
+                    g.conv_silu(pqkv, conv[self.cur].addr(), conv_w.ptr, p("y"), ch, c.ssm_conv, 0, eps)?;
                 } else {
-                    g.conv_seq(p("qkv"), conv[self.cur].addr(), conv_w.ptr, p("y"), ch, c.ssm_conv, nt, 0, 0)?;
+                    g.conv_seq(pqkv, conv[self.cur].addr(), conv_w.ptr, p("y"), ch, c.ssm_conv, nt, 0, 0)?;
                 }
                 let scale = 1.0 / (dk as f32).sqrt();
                 if rows {
-                    g.nc_deltaprod(p("y"), 0, p("ncb"), p("g"), dt_bias.ptr, a.ptr, p("o"), nk, nv, dk, dv, steps, scale, c.ssm_l2_eps, 1, ch, tab, nt)?;
+                    g.nc_deltaprod(p("y"), 0, pb, pg, dt_bias.ptr, a.ptr, p("o"), nk, nv, dk, dv, steps, scale, c.ssm_l2_eps, 1, ch, tab, nt)?;
                 } else {
-                    g.nc_deltaprod(p("y"), s[self.cur].addr(), p("ncb"), p("g"), dt_bias.ptr, a.ptr, p("o"), nk, nv, dk, dv, steps, scale, c.ssm_l2_eps, nt, ch, 0, 1)?;
+                    g.nc_deltaprod(p("y"), s[self.cur].addr(), pb, pg, dt_bias.ptr, a.ptr, p("o"), nk, nv, dk, dv, steps, scale, c.ssm_l2_eps, nt, ch, 0, 1)?;
                 }
-                let oq = g.nc_norm_gate(p("o"), norm.ptr, p("z"), dv, nt * nv, nc.norm_heads, eps, p("oq"))?;
+                let oq = g.nc_norm_gate(p("o"), norm.ptr, pz, dv, nt * nv, nc.norm_heads, eps, p("oq"))?;
                 if oq != 0 { g.gemvq(out, p("o"), c.ssm_d_inner, oq, p("mix"), ne, nt)?; } else { self.mv(out, p("o"), c.ssm_d_inner, p("mix"), ne, nt)?; }
             }
             Mixer::Attn { q, k: wk, v: wv, o, kc, vc, .. } => {
@@ -309,11 +433,15 @@ impl GpuModel<'_> {
                 }
             }
         }
-        g.nc_hc_write(x, at(HC_AM), at(HC_AW), p("mix"), 0, ne, hcn, nt)?;
-
-        let Some(fnorm) = &nc.ffn_norm else { return Ok(0) };
-        g.nc_hc_read(x, at(HC_FR), p("ncr"), ne, hcn, nt)?;
-        g.rms_norm_q(p("ncr"), ne, fnorm.ptr, p("h"), ne, ne, nt, eps, p("hq"), 0)?;
+        let Some(fnorm) = &nc.ffn_norm else {
+            self.nc_write_next(il, [at(HC_AM), at(HC_AW), p("mix"), 0], nt)?;
+            return Ok(0)
+        };
+        if !g.nc_hc_rwn(x, ne, hcn, Some([at(HC_AM), at(HC_AW), p("mix"), 0]), [at(HC_FR), fnorm.ptr, p("h"), p("hq")], [0; 4], (0, 0), nt, eps)? {
+            g.nc_hc_write(x, at(HC_AM), at(HC_AW), p("mix"), 0, ne, hcn, nt)?;
+            g.nc_hc_read(x, at(HC_FR), p("ncr"), ne, hcn, nt)?;
+            g.rms_norm_q(p("ncr"), ne, fnorm.ptr, p("h"), ne, ne, nt, eps, p("hq"), 0)?;
+        }
         let clamp = c.relu2_clamp;
         // up -> clamped relu^2 -> down of n rows a token into `y`.
         let relu2 = |up: &GpuTensor, down: &GpuTensor, u: &str, uq: &str, y: &str| -> anyhow::Result<()> {
@@ -326,24 +454,14 @@ impl GpuModel<'_> {
             NcFfn::None => unreachable!(),
             NcFfn::Dense { up, down } => {
                 relu2(up, down, "ncu", "ncuq", "ncy1")?;
-                g.nc_hc_write(x, at(HC_FM), at(HC_FW), p("ncy1"), 0, ne, hcn, nt)?;
+                self.nc_write_next(il, [at(HC_FM), at(HC_FW), p("ncy1"), 0], nt)?;
             }
-            NcFfn::Moe { latent_up, routed_norm, shared, .. } => {
+            NcFfn::Moe { shared, .. } => {
                 if let Some((su, sd)) = shared { relu2(su, sd, "ncsh", "ncshq", "ncy1")?; }
-                let cache = self.cache.as_ref().unwrap();
-                let lx = cache.layer(il).unwrap();
-                let [_, mu, md] = lx.mats;
-                let [_, (wu, su), (wd, sd)] = cache.mat_addrs(lx);
-                let (kt, slots) = (nt * k, self.slots.addr());
-                let w = self.worker.as_ref().unwrap();
-                let mb = self.nc_mailbox(il);
-                g.moe_gemv(mu.ty, mu.rows, mu.cols, wu, su, slots, kt, p("hl"), lat, k, p("ncu"), None, p("hlq"))?;
-                let dq = g.nc_relu2_q(p("ncu"), mu.rows, kt, clamp, if md.ty.float_x() { 0 } else { p("ncuq") })?;
-                g.nc_zero(p("ncyl"), lat, nt)?;
-                g.moe_down_combine(md.ty, md.rows, md.cols, wd, sd, slots, k, p("ncu"), p("ye"), dq, p("ncyl"), p("wh"), 0, 0, mb, w.layout.y, step, nt)?;
-                g.rms_norm_q(p("ncyl"), lat, routed_norm.ptr, p("ncyn"), lat, lat, nt, eps, p("ncynq"), 0)?;
-                g.gemvq(latent_up, p("ncyn"), lat, p("ncynq"), p("ncy2"), ne, nt)?;
-                g.nc_hc_write(x, at(HC_FM), at(HC_FW), p("ncy2"), if shared.is_some() { p("ncy1") } else { 0 }, ne, hcn, nt)?;
+                // After the mixer and the shared expert: the CPU worker computes its experts meanwhile (on a second
+                // stream beside them the graph ran 2.4 ms a token slower on gfx1201).
+                self.nc_routed(il, nc, nt, fused)?;
+                self.nc_write_next(il, [at(HC_FM), at(HC_FW), p("ncy2"), if shared.is_some() { p("ncy1") } else { 0 }], nt)?;
             }
         }
         Ok(0)
