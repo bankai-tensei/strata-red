@@ -725,6 +725,40 @@ impl Gpu {
         Ok(())
     }
 
+    /// `htod_on` in ring pieces of a quarter ring, so up to four are in flight and the host copy of one runs beside
+    /// the DMA of the others (`htod_on` takes whole 64 MB pieces: its host copy waits for the previous DMA), each
+    /// piece copied by the rayon pool in 1 MB parts.
+    fn htod_wide_on(&self, stream: ffi::Stream, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
+        use rayon::prelude::*;
+        const PIECE: usize = RING / 4;
+        self.use_dev();
+        anyhow::ensure!(off + src.len() <= dst.len(), "htod: {} bytes at {off} into {}", src.len(), dst.len());
+        let (s0, s1) = (src.as_ptr() as usize, src.as_ptr() as usize + src.len());
+        if src.len() < RING_MIN || self.pinned.read().unwrap().iter().any(|&(a, b, _, _)| a <= s0 && s1 <= b) {
+            return self.htod_on(stream, src, dst, off);
+        }
+        let mut g = self.staging.lock().unwrap();
+        for (i, c) in src.chunks(PIECE).enumerate() {
+            if g.head + c.len() > RING { g.head = 0; }
+            let (a, b) = (g.head, g.head + c.len());
+            while g.busy.iter().any(|&(s, e, _)| s < b && a < e) {
+                let (_, _, ev) = g.busy.pop_front().unwrap();
+                self.hip.check(unsafe { (self.hip.event_sync)(ev.ev) }, "hipEventSynchronize")?;
+            }
+            // The ring region a..b is the host's: no copy in flight reads it (waited above).
+            let dst_host = unsafe { std::slice::from_raw_parts_mut(g.host.add(a), c.len()) };
+            dst_host.par_chunks_mut(1 << 20).zip(c.par_chunks(1 << 20)).for_each(|(d, s)| d.copy_from_slice(s));
+            let r = unsafe { (self.hip.memcpy_async)((dst.addr() + (off + i * PIECE) as u64) as *mut c_void,
+                                                     g.host.add(a) as *const c_void, c.len(), ffi::MEMCPY_H2D, stream) };
+            self.hip.check(r, "hipMemcpyAsync(htod ring)")?;
+            let ev = Event::new(&self.hip)?;
+            ev.record(stream)?;
+            g.busy.push_back((a, b, ev));
+            g.head = b;
+        }
+        Ok(())
+    }
+
     /// Wait on `stream` until the point mark `n` recorded has run.
     ///
     /// Once the ring has wrapped, slot `n % MARKS` holds a later mark: waiting on it orders `stream` after that later
@@ -1543,6 +1577,11 @@ impl Backend for Gpu {
     }
 
     fn htod_side(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> { self.htod_on(self.side, src, dst, off) }
+
+    fn htod_wide(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
+        let st = if self.beside.load(std::sync::atomic::Ordering::Relaxed) { self.side } else { self.stream };
+        self.htod_wide_on(st, src, dst, off)
+    }
 
     /// `hipHostRegister` of the pages under `data`, read-only when the runtime takes that flag (the model file is
     /// mapped read-only).

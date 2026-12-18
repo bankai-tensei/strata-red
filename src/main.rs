@@ -965,7 +965,7 @@ impl Engine {
             self.mtp = Some(cal_mtp.unwrap_or(0));
             mtp_cal = cal_mtp.is_some();
         }
-        let short = self.short.unwrap_or_else(|| get("short").unwrap_or(32));
+        let short = self.short.unwrap_or_else(|| get("short").unwrap_or_else(|| arch_default_short(&m.cfg.arch)));
         // The global pool can be built once; a model loaded later by `serve` keeps the first one's threads.
         // GPU expert work is memory-bound, so SMT siblings only add contention (6 threads beat 12 on the reference
         // 6-core/12-thread Ryzen). `--fast-cpu` is memory-bound the same way (Qwen4-35B-A3B IQ4_XS on a 16-core/32-thread
@@ -4548,6 +4548,11 @@ fn own_chunk_with(arch: &str, var: impl Fn(&str) -> Option<usize>) -> usize {
 
 /// The chunk a user gets without a calibration file. `None`: the engine prefills one token at a time and reads no
 /// chunk at all, so there is no chunk to search and none to write.
+/// The short-prompt threshold without a calibration. NemoChonk: its chunked prefill streams each missed expert once a
+/// chunk, which beats the TMAX-token forwards from about 128 tokens (RX 9070 XT, Q3_K_M, best of 3: 99 against 92
+/// tok/s at 128, 63 against 67 at 64, 190 against 104 at 256).
+fn arch_default_short(arch: &str) -> usize { if arch == "nemochonk" { 128 } else { 32 } }
+
 fn arch_default_chunk(arch: &str) -> Option<usize> {
     if arch == "gemma4" { Some(256) }
     else if arch == "glm5-next" { Some(512) }
@@ -4695,7 +4700,7 @@ fn build_space(arch: &str, s: &CalibSettings, has_mtp: bool) -> Vec<KnobSpec> {
         // threshold just above each --pp depth flips exactly that depth into the short path; 32 is the default.
         // Depths past 4096 are left out: a 16K prompt on the short path runs token by token for minutes, and its
         // samples used up the time budget without ever winning (issue #168).
-        let mut short: Vec<f64> = vec![32.0];
+        let mut short: Vec<f64> = vec![32.0, arch_default_short(arch) as f64];
         short.extend(s.pp.iter().filter(|&&pp| pp <= 4096).map(|&pp| pp.saturating_add(1) as f64));
         short.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         short.dedup();
@@ -4748,7 +4753,7 @@ fn baseline_knobs(space: &[KnobSpec], arch: &str) -> Knobs {
     for s in space {
         let v = match s.name.as_str() {
             "chunk" => default_chunk,
-            "short" => 32.0,
+            "short" => arch_default_short(arch) as f64,
             "mtp" => 0.0,
             _ => s.values.first().copied().unwrap_or(0.0),
         };

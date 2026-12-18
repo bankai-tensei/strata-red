@@ -422,6 +422,40 @@ pub(super) fn pf_chunk(chunk: usize) -> usize {
 /// those parts (attention: the decode kernel for every row; projections: GEMVs 16 rows a launch; routed experts: the
 /// expert GEMVs), so its logits match the token-by-token path to fp32 rounding. A parity check, not a speed path: the
 /// GEMMs take f16 inputs (about 5e-3 on the synthetic logits).
+/// `STRATA_NC_PF_PROF=1`: per chunk, the wall time of each phase (the stream synced between phases, so the chunk
+/// runs slower) and the staged expert traffic, printed when the chunk ends.
+struct PfProf { on: bool, at: std::cell::Cell<std::time::Instant>, ms: std::cell::RefCell<[f64; PF_PHASES]>, staged: std::cell::Cell<(usize, usize)> }
+const PF_PHASES: usize = 9;
+const PF_NAMES: [&str; PF_PHASES] = ["embed", "read+router", "delta", "attn", "dense-ffn", "route+plan", "resident", "staged", "combine+up"];
+impl PfProf {
+    fn new() -> Self {
+        let on = std::env::var_os("STRATA_NC_PF_PROF").is_some_and(|v| v != "0");
+        PfProf { on, at: std::cell::Cell::new(std::time::Instant::now()), ms: std::cell::RefCell::new([0.0; PF_PHASES]), staged: std::cell::Cell::new((0, 0)) }
+    }
+    /// Sync, then charge the time since the last lap to `phase`.
+    fn lap(&self, g: &dyn Backend, phase: usize) -> anyhow::Result<()> {
+        if !self.on { return Ok(()) }
+        g.sync()?;
+        let now = std::time::Instant::now();
+        self.ms.borrow_mut()[phase] += (now - self.at.get()).as_secs_f64() * 1e3;
+        self.at.set(now);
+        Ok(())
+    }
+    fn report(&self, t: usize, pos: usize) {
+        if !self.on { return }
+        let ms = self.ms.borrow();
+        let total: f64 = ms.iter().sum();
+        let parts: Vec<String> = PF_NAMES.iter().zip(ms.iter()).map(|(n, v)| format!("{n} {v:.0}")).collect();
+        let (ne, bytes) = self.staged.get();
+        crate::say!("nc prefill chunk of {t} at {pos}: {total:.0} ms ({:.0} tok/s); ms: {}; staged {ne} experts, {:.2} GB",
+                    t as f64 / total * 1e3, parts.join(", "), bytes as f64 / 1e9);
+    }
+}
+
+/// The prefill's page-cache prefetch thread (`moe_chunk_nc`); `STRATA_NC_PF_PREFETCH=0` turns it off.
+static PF_PREFETCH: std::sync::OnceLock<std::sync::Mutex<crate::weights::Prefetch>> = std::sync::OnceLock::new();
+fn pf_prefetch_on() -> bool { !std::env::var("STRATA_NC_PF_PREFETCH").is_ok_and(|v| v == "0") }
+
 #[derive(Clone, Copy, Default)]
 struct PfExact { attn: bool, proj: bool, moe: bool }
 fn pf_exact() -> PfExact {
@@ -470,6 +504,8 @@ impl GpuModel<'_> {
         let step_at = |r: usize| steps + 8 * r as u64;
         let x = at(lay.xs);
         let tm = self.tmax().min(TMAX).max(1);
+        let prof = PfProf::new();
+        prof.lap(g.as_ref(), 0)?;
         let exact = pf_exact();
         // A projection over the chunk's rows: the GEMM, or (exact) the decode GEMV 16 rows a launch.
         let dense = |w: &GpuTensor, x: u64, xs: usize, y: u64, ys: usize| -> anyhow::Result<()> {
@@ -499,6 +535,7 @@ impl GpuModel<'_> {
             }
 
             let h = at(lay.h);
+            prof.lap(g.as_ref(), 1)?;
             match &l.mixer {
                 Mixer::Delta { qkv, gate, beta, alpha, dt_bias, a, conv_w, norm, out, conv, s, .. } => {
                     let (dk, nk, nv, dv, steps_n) = (c.ssm_d_state, c.ssm_n_group, c.ssm_dt_rank, c.ssm_dv(), c.ssm_steps.max(1));
@@ -517,6 +554,7 @@ impl GpuModel<'_> {
                                    nk, nv, dk, dv, steps_n, scale, c.ssm_l2_eps, t, ch, 0, 1)?;
                     g.nc_norm_gate(at(lay.o), norm.ptr, at(lay.z), dv, t * nv, nc.norm_heads, eps, 0)?;
                     dense(out, at(lay.o), c.ssm_d_inner, at(lay.mix), ne)?;
+                    prof.lap(g.as_ref(), 2)?;
                 }
                 Mixer::Attn { q, k: wk, v: wv, o, kc, vc, .. } => {
                     let (hd, nh, nkv) = (c.head_dim, c.n_head, c.n_head_kv_at(il).max(1));
@@ -574,6 +612,7 @@ impl GpuModel<'_> {
                         r0 += n;
                     }
                     dense(o, att, nh * hd, at(lay.mix), ne)?;
+                    prof.lap(g.as_ref(), 3)?;
                 }
             }
             g.nc_hc_write(x, hc_at(HC_AM), hc_at(HC_AW), at(lay.mix), 0, ne, hcn, t)?;
@@ -593,19 +632,22 @@ impl GpuModel<'_> {
                 NcFfn::Dense { up, down } => {
                     relu2(up, down, at(lay.y1))?;
                     g.nc_hc_write(x, hc_at(HC_FM), hc_at(HC_FW), at(lay.y1), 0, ne, hcn, t)?;
+                    prof.lap(g.as_ref(), 4)?;
                 }
                 NcFfn::Moe { latent_up, routed_norm, shared, .. } => {
                     if let Some((su, sd)) = shared { relu2(su, sd, at(lay.y1))?; }
+                    prof.lap(g.as_ref(), 4)?;
                     let bias = match &l.ffn { Ffn::Moe { bias, .. } => bias.as_ref().map_or(0, |b| b.ptr), _ => 0 };
                     let space = match c.router_bias { RouterBias::None => 0, RouterBias::Score => 1, RouterBias::Logit => 2 };
                     let table = self.cache.as_ref().unwrap().layer(il).context("NemoChonk: a MoE block without its expert cache")?.table_dev.addr();
                     g.nc_moe_route(at(lay.rl), c.n_expert, k, c.expert_weights_scale, table, at(lay.ids), at(lay.wts), at(lay.slots),
                                    at(lay.wh), at(lay.hl), 0, lat, 0, steps, t, 0, 0, 0, bias, space)?;
-                    routed.push((il, self.moe_chunk_nc(il, t, &lay, exact.moe)?));
+                    routed.push((il, self.moe_chunk_nc(il, t, &lay, exact.moe, &prof)?));
                     let g = &self.gpu;
                     g.rms_norm(at(lay.yl), lat, routed_norm.ptr, at(lay.yn), lat, lat, t, eps)?;
                     dense(latent_up, at(lay.yn), lat, at(lay.y2), ne)?;
                     g.nc_hc_write(x, hc_at(HC_FM), hc_at(HC_FW), at(lay.y2), if shared.is_some() { at(lay.y1) } else { 0 }, ne, hcn, t)?;
+                    prof.lap(g.as_ref(), 8)?;
                 }
             }
             self.gpu.kick()?;
@@ -615,13 +657,14 @@ impl GpuModel<'_> {
         // Row 0 of `x` gets the last row's streams (the head and the next decode step read it).
         let pf = self.pf.as_ref().unwrap();
         self.gpu.dtod(&pf.slab, 4 * (lay.xs + (t - 1) * d), &self.x, 0, 4 * d)?;
+        prof.report(t, self.pos);
         self.pos += t;
         Ok(())
     }
 
     /// The routed experts of block `il` over `t` rows: ids and weights from `nc_moe_route` (in the slab), the experts'
     /// rows grouped and run as grouped GEMMs, the weighted sum into `yl` (latent width).
-    fn moe_chunk_nc(&self, il: usize, t: usize, lay: &PfLay, exact: bool) -> anyhow::Result<Vec<i32>> {
+    fn moe_chunk_nc(&self, il: usize, t: usize, lay: &PfLay, exact: bool, prof: &PfProf) -> anyhow::Result<Vec<i32>> {
         let c = &self.m.cfg;
         let (k, lat, ne_x) = (c.n_expert_used, c.moe_latent, c.n_expert);
         let pf = self.pf.as_ref().unwrap();
@@ -700,6 +743,19 @@ impl GpuModel<'_> {
         let (ge, ye, xr) = (at(lay.ge), at(lay.ye), at(lay.xrow));
         let w_up = self.m.w.layer(il, MATS[1])?;
         let w_dn = self.m.w.layer(il, MATS[2])?;
+        // Ask the drive for every missed expert of the layer at once (a background `MADV_WILLNEED` thread, in group
+        // order): a model larger than RAM keeps only part of them in the page cache, and the copies below would
+        // otherwise read them a page fault at a time.
+        if !missed.is_empty() && pf_prefetch_on() {
+            let rs: Vec<(usize, usize)> = missed.iter()
+                .flat_map(|&e| [(w_up.data[e * ub..].as_ptr() as usize, ub), (w_dn.data[e * db..].as_ptr() as usize, db)]).collect();
+            PF_PREFETCH.get_or_init(|| std::sync::Mutex::new(crate::weights::Prefetch::start())).lock().unwrap().send(rs);
+        }
+        if prof.on {
+            let (a, b) = prof.staged.get();
+            prof.staged.set((a + missed.len(), b + missed.len() * (ub + db)));
+        }
+        prof.lap(g.as_ref(), 5)?;
         for (gi, ((v, lo, hi), ((us, un), (ds, dn)))) in groups.iter().zip(&spans).enumerate() {
             if gi >= n_res_groups {
                 // Stage the group: runs of consecutive ids are contiguous in the weights. The copies queue on the
@@ -707,8 +763,8 @@ impl GpuModel<'_> {
                 let mut i = 0;
                 for run in v.chunk_by(|a, b| b.0 == a.0 + 1) {
                     let (e0, n) = (run[0].0, run.len());
-                    g.htod(&w_up.data[e0 * ub..(e0 + n) * ub], &pf.staging, i * ub)?;
-                    g.htod(&w_dn.data[e0 * db..(e0 + n) * db], &pf.staging, per * ub + i * db)?;
+                    g.htod_wide(&w_up.data[e0 * ub..(e0 + n) * ub], &pf.staging, i * ub)?;
+                    g.htod_wide(&w_dn.data[e0 * db..(e0 + n) * db], &pf.staging, per * ub + i * db)?;
                     i += n;
                 }
             }
@@ -745,7 +801,9 @@ impl GpuModel<'_> {
             g.nc_relu2(ge + (4 * lo * ffe) as u64, rows * ffe, c.relu2_clamp)?;
             g.gemm_grouped(md.ty, md.rows, md.cols, tp(*ds), &tiles[2 * ds..2 * (ds + dn)], ge + (4 * lo * ffe) as u64, ffe, rows, 0,
                            ye + (4 * lo * lat) as u64, lat, 0)?;
+            if gi < n_res_groups { prof.lap(g.as_ref(), 6)?; }
         }
+        prof.lap(g.as_ref(), 7)?;
         if exact {
             let id: Vec<i32> = (0..(t * k) as i32).collect();
             g.put(&id, &pf.slab, lay.inv)?;

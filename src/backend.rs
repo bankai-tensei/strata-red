@@ -238,6 +238,10 @@ pub trait Backend: Send {
     /// `main_waits`/`side_waits` hold the other queue there. A backend with one queue copies in order with its
     /// kernels, so these defaults are already correct.
     fn htod_side(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> { self.htod(src, dst, off) }
+    /// `htod` for large streamed copies (NemoChonk's prefill expert staging): where the backend stages through a host
+    /// ring, smaller ring pieces so the host copy of one runs beside the DMA of the one before, each piece copied by
+    /// several threads. The same bytes land as with `htod`.
+    fn htod_wide(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> { self.htod(src, dst, off) }
     /// Page-lock `data` (host memory that outlives this backend, such as the mapped model file), so `htod` from it
     /// is a DMA without a copy through a staging buffer. False when the backend does not do that.
     fn pin_host(&self, _data: &[u8]) -> anyhow::Result<bool> { Ok(false) }
