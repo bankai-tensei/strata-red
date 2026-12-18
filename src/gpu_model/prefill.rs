@@ -1168,6 +1168,7 @@ impl GpuModel<'_> {
             if dense.is_some() { rot(h, ne, 0, t)?; }
             pp.mark(&**g, pf_prof::POST)?;
             match &ly.ffn {
+                Ffn::None => unreachable!("a NemoChonk block runs in layer_nc"),
                 Ffn::Dense { gate, up, down } => {
                     g.gemm_dense(gate, t, hm, ne, at(l.ge), c.n_ff, bf)?;
                     g.gemm_dense(up, t, hm, ne, at(l.ge), c.n_ff, 1 | SAME_X | bf)?;
