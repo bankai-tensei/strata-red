@@ -423,10 +423,12 @@ pub(super) fn pf_lay(m: &Model, chunk: usize) -> PfLay {
             up, y1, ge, ye, yl, yn, y2, ge_rows, total }
 }
 
-/// The chunk the NemoChonk prefill buffer is planned for: `STRATA_NC_CHUNK`, else the load's chunk capped at 2048 (the
-/// routed expert rows, chunk * k * n_ff_exp floats, are the largest region: 335 MB at 2048).
+/// The chunk the NemoChonk prefill buffer is planned for: `STRATA_NC_CHUNK`, else the load's chunk capped at 4096. A
+/// chunk stages about the same experts whatever its length, so longer chunks pay off: RX 9070 XT, Q3_K_M, 4096 against
+/// 2048 tokens a chunk: 933 against 656 tok/s on a 4096-token prompt, 1015 against 822 on 8192, for a 1078 MB buffer
+/// against 666 MB (about 170 fewer experts in VRAM; decode the same within noise).
 pub(super) fn pf_chunk(chunk: usize) -> usize {
-    std::env::var("STRATA_NC_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&v| v > 0).unwrap_or(chunk.min(2048))
+    std::env::var("STRATA_NC_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&v| v > 0).unwrap_or(chunk.min(4096))
 }
 
 /// `STRATA_NC_PF_EXACT=1` (or a list of `attn`, `proj`, `moe`): the prefill runs the decode path's fp32 kernels for
