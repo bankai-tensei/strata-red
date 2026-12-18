@@ -242,6 +242,11 @@ pub trait Backend: Send {
     /// ring, smaller ring pieces so the host copy of one runs beside the DMA of the one before, each piece copied by
     /// several threads. The same bytes land as with `htod`.
     fn htod_wide(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> { self.htod(src, dst, off) }
+    /// `htod_wide` on the second queue (`htod_side`'s), ordered against the main one with the marks below.
+    fn htod_wide_side(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> { self.htod_side(src, dst, off) }
+    /// `htod_wide`'s host side since the last call (then reset): ns copying into the ring, ns waiting for the ring to
+    /// free, bytes. Zeros where the backend has no ring.
+    fn wide_stats(&self) -> [u64; 3] { [0; 3] }
     /// Page-lock `data` (host memory that outlives this backend, such as the mapped model file), so `htod` from it
     /// is a DMA without a copy through a staging buffer. False when the backend does not do that.
     fn pin_host(&self, _data: &[u8]) -> anyhow::Result<bool> { Ok(false) }

@@ -741,20 +741,26 @@ impl Gpu {
         for (i, c) in src.chunks(PIECE).enumerate() {
             if g.head + c.len() > RING { g.head = 0; }
             let (a, b) = (g.head, g.head + c.len());
+            let t0 = std::time::Instant::now();
             while g.busy.iter().any(|&(s, e, _)| s < b && a < e) {
                 let (_, _, ev) = g.busy.pop_front().unwrap();
                 self.hip.check(unsafe { (self.hip.event_sync)(ev.ev) }, "hipEventSynchronize")?;
             }
+            let t1 = std::time::Instant::now();
             // The ring region a..b is the host's: no copy in flight reads it (waited above).
             let dst_host = unsafe { std::slice::from_raw_parts_mut(g.host.add(a), c.len()) };
-            dst_host.par_chunks_mut(1 << 20).zip(c.par_chunks(1 << 20)).for_each(|(d, s)| d.copy_from_slice(s));
+            dst_host.par_chunks_mut(1 << 20).zip(c.par_chunks(1 << 20)).for_each(|(d, s)| copy_stream(d, s));
+            use std::sync::atomic::Ordering::Relaxed;
+            WIDE_STATS[0].fetch_add(t1.elapsed().as_nanos() as u64, Relaxed);
+            WIDE_STATS[1].fetch_add((t1 - t0).as_nanos() as u64, Relaxed);
+            WIDE_STATS[2].fetch_add(c.len() as u64, Relaxed);
             let r = unsafe { (self.hip.memcpy_async)((dst.addr() + (off + i * PIECE) as u64) as *mut c_void,
                                                      g.host.add(a) as *const c_void, c.len(), ffi::MEMCPY_H2D, stream) };
             self.hip.check(r, "hipMemcpyAsync(htod ring)")?;
             let ev = Event::new(&self.hip)?;
             ev.record(stream)?;
             g.busy.push_back((a, b, ev));
-            g.head = b;
+            g.head = (b + 63) & !63;  // pieces start 64-byte aligned (`copy_stream` streams aligned stores)
         }
         Ok(())
     }
@@ -1152,6 +1158,51 @@ static MOE_GRP: LazyLock<bool> = LazyLock::new(|| std::env::var("STRATA_MOE_GRP"
 const GRAPHS_MAX: usize = 32;
 
 const RING: usize = 64 << 20;
+/// `d.copy_from_slice(s)` with non-temporal stores where the CPU has AVX2 (`STRATA_NC_NT_COPY=0`: plain copy). The ring
+/// is read next by the DMA, not the CPU, and a plain copy reads each ring line before writing it: on the Ryzen 7 5700X
+/// (DDR4, 30 GB/s read) a page-cache to ring copy runs at 9-10 GB/s plain, 14.6 non-temporal, and the ring copy is
+/// what holds NemoChonk's prefill staging (5.7 GB/s beside the DMA). Ends with a fence, so the stores are visible
+/// before the caller queues the DMA that reads them.
+fn copy_stream(d: &mut [u8], s: &[u8]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static NT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::is_x86_feature_detected!("avx2") && !std::env::var("STRATA_NC_NT_COPY").is_ok_and(|v| v == "0")
+        });
+        if *NT && d.len() == s.len() && d.as_ptr() as usize % 32 == 0 {
+            unsafe { copy_nt(d, s) };
+            return;
+        }
+    }
+    d.copy_from_slice(s);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn copy_nt(d: &mut [u8], s: &[u8]) {
+    use std::arch::x86_64::*;
+    let n = d.len() / 128 * 128;
+    let (dp, sp) = (d.as_mut_ptr(), s.as_ptr());
+    let mut i = 0;
+    while i < n {
+        unsafe {
+            let a = _mm256_loadu_si256(sp.add(i).cast());
+            let b = _mm256_loadu_si256(sp.add(i + 32).cast());
+            let c = _mm256_loadu_si256(sp.add(i + 64).cast());
+            let e = _mm256_loadu_si256(sp.add(i + 96).cast());
+            _mm256_stream_si256(dp.add(i).cast(), a);
+            _mm256_stream_si256(dp.add(i + 32).cast(), b);
+            _mm256_stream_si256(dp.add(i + 64).cast(), c);
+            _mm256_stream_si256(dp.add(i + 96).cast(), e);
+        }
+        i += 128;
+    }
+    d[n..].copy_from_slice(&s[n..]);
+    _mm_sfence();
+}
+
+/// `htod_wide`'s host side since the last `wide_stats`: ns copying into the ring, ns waiting for ring pieces, bytes.
+static WIDE_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 /// Mark events of the copy queue (`Gpu::mark`).
 const MARKS: usize = 64;
 
@@ -1577,6 +1628,10 @@ impl Backend for Gpu {
     }
 
     fn htod_side(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> { self.htod_on(self.side, src, dst, off) }
+
+    fn htod_wide_side(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> { self.htod_wide_on(self.side, src, dst, off) }
+
+    fn wide_stats(&self) -> [u64; 3] { WIDE_STATS.each_ref().map(|a| a.swap(0, std::sync::atomic::Ordering::Relaxed)) }
 
     fn htod_wide(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
         let st = if self.beside.load(std::sync::atomic::Ordering::Relaxed) { self.side } else { self.stream };

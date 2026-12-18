@@ -437,15 +437,19 @@ pub(super) fn pf_chunk(chunk: usize) -> usize {
 /// GEMMs take f16 inputs (about 5e-3 on the synthetic logits).
 /// `STRATA_NC_PF_PROF=1`: per chunk, the wall time of each phase (the stream synced between phases, so the chunk
 /// runs slower) and the staged expert traffic, printed when the chunk ends.
-struct PfProf { on: bool, at: std::cell::Cell<std::time::Instant>, ms: std::cell::RefCell<[f64; PF_PHASES]>, staged: std::cell::Cell<(usize, usize)> }
-const PF_PHASES: usize = 12;
+struct PfProf { on: bool, at: std::cell::Cell<std::time::Instant>, ms: std::cell::RefCell<[f64; PF_PHASES]>, staged: std::cell::Cell<(usize, usize)>,
+                restaged: std::cell::Cell<usize> }
+/// The profiler's missed experts of each layer in the chunk before (to count what a chunk stages again).
+static PF_PREV: std::sync::Mutex<Vec<Vec<usize>>> = std::sync::Mutex::new(Vec::new());
+const PF_PHASES: usize = 13;
 // "attn" is the projections, the dense rows and the output; "a-score", "a-select" and "a-rows" split the rows past top_k.
 const PF_NAMES: [&str; PF_PHASES] = ["embed", "read+router", "delta", "attn", "dense-ffn", "route+plan", "resident", "staged", "combine+up",
-                                     "a-score", "a-select", "a-rows"];
+                                     "a-score", "a-select", "a-rows", "st-copy"];
 impl PfProf {
     fn new() -> Self {
         let on = std::env::var_os("STRATA_NC_PF_PROF").is_some_and(|v| v != "0");
-        PfProf { on, at: std::cell::Cell::new(std::time::Instant::now()), ms: std::cell::RefCell::new([0.0; PF_PHASES]), staged: std::cell::Cell::new((0, 0)) }
+        PfProf { on, at: std::cell::Cell::new(std::time::Instant::now()), ms: std::cell::RefCell::new([0.0; PF_PHASES]), staged: std::cell::Cell::new((0, 0)),
+                 restaged: std::cell::Cell::new(0) }
     }
     /// Sync, then charge the time since the last lap to `phase`.
     fn lap(&self, g: &dyn Backend, phase: usize) -> anyhow::Result<()> {
@@ -456,14 +460,17 @@ impl PfProf {
         self.at.set(now);
         Ok(())
     }
-    fn report(&self, t: usize, pos: usize) {
+    fn report(&self, g: &dyn Backend, t: usize, pos: usize) {
         if !self.on { return }
+        let [cp, wt, by] = g.wide_stats();
         let ms = self.ms.borrow();
         let total: f64 = ms.iter().sum();
         let parts: Vec<String> = PF_NAMES.iter().zip(ms.iter()).map(|(n, v)| format!("{n} {v:.0}")).collect();
         let (ne, bytes) = self.staged.get();
-        crate::say!("nc prefill chunk of {t} at {pos}: {total:.0} ms ({:.0} tok/s); ms: {}; staged {ne} experts, {:.2} GB",
-                    t as f64 / total * 1e3, parts.join(", "), bytes as f64 / 1e9);
+        crate::say!("nc prefill chunk of {t} at {pos}: {total:.0} ms ({:.0} tok/s); ms: {}; staged {ne} experts ({} staged in the chunk before \
+                     too), {:.2} GB; host side: {:.2} GB copied into the ring in {:.0} ms ({:.1} GB/s), {:.0} ms waiting for ring pieces",
+                    t as f64 / total * 1e3, parts.join(", "), self.restaged.get(), bytes as f64 / 1e9, by as f64 / 1e9, cp as f64 / 1e6,
+                    by as f64 / cp.max(1) as f64, wt as f64 / 1e6);
     }
 }
 
@@ -477,6 +484,8 @@ struct PfExact { attn: bool, proj: bool, moe: bool, noflash: bool }
 /// Rows a selection block of the prefill attention scores, selects and gathers at once (`ncpfsc`: rows * ctx floats).
 const PF_SEL_ROWS: usize = 128;
 /// `STRATA_NC_PF_GATHER=0`: rows past top_k attend through the decode kernel TMAX rows at a time instead.
+/// `STRATA_NC_PF_OVERLAP=0`: staged expert groups copy in order with the GEMMs, into one staging buffer.
+fn pf_overlap_on() -> bool { !std::env::var("STRATA_NC_PF_OVERLAP").is_ok_and(|v| v == "0") }
 fn pf_gather_on() -> bool { !std::env::var("STRATA_NC_PF_GATHER").is_ok_and(|v| v == "0") }
 /// `STRATA_NC_PF_WMMA=0`: the gather rows take the scalar f32 `attn_prefill_gather` instead of `nc_attn_gather_wmma`.
 fn pf_wmma_on() -> bool { !std::env::var("STRATA_NC_PF_WMMA").is_ok_and(|v| v == "0") }
@@ -538,6 +547,7 @@ impl GpuModel<'_> {
         let x = at(lay.xs);
         let tm = self.tmax().min(TMAX).max(1);
         let prof = PfProf::new();
+        if prof.on { g.wide_stats(); }
         prof.lap(g.as_ref(), 0)?;
         let exact = pf_exact();
         // A projection over the chunk's rows: the GEMM, or (exact) the decode GEMV 16 rows a launch.
@@ -707,7 +717,7 @@ impl GpuModel<'_> {
         // Row 0 of `x` gets the last row's streams (the head and the next decode step read it).
         let pf = self.pf.as_ref().unwrap();
         self.gpu.dtod(&pf.slab, 4 * (lay.xs + (t - 1) * d), &self.x, 0, 4 * d)?;
-        prof.report(t, self.pos);
+        prof.report(self.gpu.as_ref(), t, self.pos);
         self.pos += t;
         Ok(())
     }
@@ -750,10 +760,24 @@ impl GpuModel<'_> {
         g.put(&inv, &pf.slab, lay.inv)?;
         let ffe = mu.rows;
         let (ub, db) = (mu.bytes, md.bytes);
-        // Experts a staging group holds: the whole staging buffer, up matrices then down matrices.
-        let per = pf.staging.len() / (ub + db).max(1);
+        // Overlapped staging (default): the staging buffer is two halves, group j in half j % 2, its copy on the
+        // second queue beside the GEMMs of group j - 1. Else one group fills the whole buffer, copied in order with the
+        // GEMMs. Each half (or the buffer) holds up matrices then down matrices.
+        let ov = pf_overlap_on() && !exact;
+        let sec = if ov { pf.staging.len() / 2 } else { pf.staging.len() };
+        // STRATA_NC_STAGE_PER: a test cap on the experts a group holds (many groups from a tiny model's experts).
+        let cap = std::env::var("STRATA_NC_STAGE_PER").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
+        let per = (sec / (ub + db).max(1)).min(cap);
         ensure!(per > 0 || missed.is_empty(), "NemoChonk prefill: no staging room for one expert");
         let sp = pf.staging.addr();
+        let half = |j: usize| if ov { j % 2 * sec } else { 0 };
+        if prof.on {
+            let mut prev = PF_PREV.lock().unwrap();
+            if self.pos == 0 { prev.clear(); }
+            if prev.len() <= il { prev.resize(il + 1, Vec::new()); }
+            prof.restaged.set(prof.restaged.get() + missed.iter().filter(|e| prev[il].binary_search(e).is_ok()).count());
+            prev[il] = missed.clone();
+        }
         let w_up = self.m.w.layer(il, MATS[1])?;
         let w_dn = self.m.w.layer(il, MATS[2])?;
         // Ask the drive for every missed expert of the layer at once (a background `MADV_WILLNEED` thread, in group
@@ -788,18 +812,68 @@ impl GpuModel<'_> {
         };
         split(res.iter().map(|&e| { let s = cache.slot(il, e) as usize; (e, wu + (s * su) as u64, wd + (s * sd) as u64) }).collect(), None);
         for (j, grp) in staged.iter().enumerate() {
-            split(grp.iter().enumerate().map(|(i, &e)| (e, sp + (i * ub) as u64, sp + (per * ub + i * db) as u64)).collect(), Some(j));
+            let h = sp + half(j) as u64;
+            split(grp.iter().enumerate().map(|(i, &e)| (e, h + (i * ub) as u64, h + (per * ub + i * db) as u64)).collect(), Some(j));
         }
         let span = |v: &[(usize, u64, u64)]| (start[v[0].0], start[v[v.len() - 1].0] + count[v[v.len() - 1].0]);
         // Stage group j: runs of consecutive ids are contiguous in the weights. The copies queue on the stream after
         // the GEMMs of the part before, so one staging buffer serves every group.
+        let nocopy = prof.on && std::env::var("STRATA_NC_PF_NOCOPY").is_ok_and(|v| v == "1");
         let copy = |j: usize| -> anyhow::Result<()> {
-            let mut i = 0;
+            if nocopy { return Ok(()); }  // profiling the GEMMs alone: the staged experts are left as they were
+            let (mut i, h) = (0, half(j));
             for run in staged[j].chunk_by(|a, b| *b == *a + 1) {
                 let (e0, n) = (run[0], run.len());
-                g.htod_wide(&w_up.data[e0 * ub..(e0 + n) * ub], &pf.staging, i * ub)?;
-                g.htod_wide(&w_dn.data[e0 * db..(e0 + n) * db], &pf.staging, per * ub + i * db)?;
+                let (us, ds) = (&w_up.data[e0 * ub..(e0 + n) * ub], &w_dn.data[e0 * db..(e0 + n) * db]);
+                if ov {
+                    g.htod_wide_side(us, &pf.staging, h + i * ub)?;
+                    g.htod_wide_side(ds, &pf.staging, h + per * ub + i * db)?;
+                } else {
+                    g.htod_wide(us, &pf.staging, h + i * ub)?;
+                    g.htod_wide(ds, &pf.staging, h + per * ub + i * db)?;
+                }
                 i += n;
+            }
+            Ok(())
+        };
+        // Run every part through `run` with its group's copy before it. Overlapped: the resident parts first, then
+        // group 0's copy (after all the main queue has so far: the GEMMs of the layer before read both halves); per
+        // group j the main queue waits for its copy, runs its parts, and group j + 1's copy follows on the second
+        // queue once group j - 1's GEMMs (the last reader of its half) are done. The host side of that copy runs
+        // while the GPU works through group j.
+        let schedule = |run: &mut dyn FnMut(usize) -> anyhow::Result<()>| -> anyhow::Result<()> {
+            if !ov || staged.is_empty() {
+                for (p, (_, cp)) in parts.iter().enumerate() {
+                    if let Some(j) = cp {
+                        if prof.on { prof.lap(g.as_ref(), 7)?; }
+                        copy(*j)?;
+                        if prof.on { prof.lap(g.as_ref(), 12)?; }
+                    }
+                    run(p)?;
+                }
+                return Ok(());
+            }
+            let first = parts.iter().position(|(_, cp)| cp.is_some()).unwrap_or(parts.len());
+            let before = g.main_mark()?;
+            for p in 0..first { run(p)?; }
+            let (mut sm, mut mm) = (vec![0usize; staged.len()], vec![0usize; staged.len()]);
+            g.side_waits(before)?;
+            copy(0)?;
+            sm[0] = g.side_mark()?;
+            let mut p = first;
+            for j in 0..staged.len() {
+                g.main_waits(sm[j])?;
+                loop {
+                    run(p)?;
+                    p += 1;
+                    if p >= parts.len() || parts[p].1.is_some() { break; }
+                }
+                mm[j] = g.main_mark()?;
+                if j + 1 < staged.len() {
+                    if j >= 1 { g.side_waits(mm[j - 1])?; }
+                    copy(j + 1)?;
+                    sm[j + 1] = g.side_mark()?;
+                }
             }
             Ok(())
         };
@@ -810,10 +884,12 @@ impl GpuModel<'_> {
             // (whole tokens, at most `ge_rows` and 8192: the grid's y) go up, relu^2 and down through `ge`.
             let n = t * k;
             let step = (lay.ge_rows.min(8192) / k).max(1) * k;
-            for (v, cp) in &parts {
-                if let Some(j) = cp { copy(*j)?; }
+            schedule(&mut |pi: usize| {
+                let v = &parts[pi].0;
                 let staged_part = cache.slot(il, v[0].0) < 0;
-                let (ubase, ustride, dbase, dstride) = if staged_part { (sp, ub, sp + (per * ub) as u64, db) } else { (wu, su, wd, sd) };
+                // A staged part's group: its experts' index among the missed ones, `per` a group.
+                let h = if staged_part { sp + half(missed.iter().position(|&m| m == v[0].0).unwrap() / per) as u64 } else { 0 };
+                let (ubase, ustride, dbase, dstride) = if staged_part { (h, ub, h + (per * ub) as u64, db) } else { (wu, su, wd, sd) };
                 let mut sl = vec![-1i32; n];
                 for &(e, _, _) in v {
                     // A staged expert's index in its group (groups are `per` consecutive missed experts).
@@ -827,7 +903,8 @@ impl GpuModel<'_> {
                     g.nc_relu2(ge, m * ffe, c.relu2_clamp)?;
                     g.moe_gemv(md.ty, md.rows, md.cols, dbase, dstride, at(lay.slots) + 4 * e0 as u64, m, ge, ffe, 1, ye + (4 * e0 * lat) as u64, None, 0)?;
                 }
-            }
+                Ok(())
+            })?;
             let id: Vec<i32> = (0..n as i32).collect();
             g.put(&id, &pf.slab, lay.inv)?;
         } else {
@@ -854,15 +931,16 @@ impl GpuModel<'_> {
             ensure!(8 * tiles.len() <= pf.tiles.len(), "NemoChonk prefill: tile list overflow ({} tiles)", tiles.len() / 2);
             g.put(&tiles, &pf.tiles, 0)?;
             let tp = |s: usize| pf.tiles.addr() + 16 * s as u64;
-            for ((v, cp), ((us, un), (ds, dn))) in parts.iter().zip(&spans) {
-                if let Some(j) = cp { copy(*j)?; }
+            schedule(&mut |pi: usize| {
+                let ((v, cp), &((us, un), (ds, dn))) = (&parts[pi], &spans[pi]);
                 let (lo, hi) = span(v);
                 let rows = hi - lo;
-                g.gemm_grouped(mu.ty, mu.rows, mu.cols, tp(*us), &tiles[2 * us..2 * (us + un)], at(lay.hl), lat, t, xr + 4 * lo as u64, ge, ffe, 0)?;
+                g.gemm_grouped(mu.ty, mu.rows, mu.cols, tp(us), &tiles[2 * us..2 * (us + un)], at(lay.hl), lat, t, xr + 4 * lo as u64, ge, ffe, 0)?;
                 g.nc_relu2(ge, rows * ffe, c.relu2_clamp)?;
-                g.gemm_grouped(md.ty, md.rows, md.cols, tp(*ds), &tiles[2 * ds..2 * (ds + dn)], ge, ffe, rows, 0, ye + (4 * lo * lat) as u64, lat, 0)?;
+                g.gemm_grouped(md.ty, md.rows, md.cols, tp(ds), &tiles[2 * ds..2 * (ds + dn)], ge, ffe, rows, 0, ye + (4 * lo * lat) as u64, lat, 0)?;
                 if cp.is_none() && cache.slot(il, v[0].0) >= 0 { prof.lap(g.as_ref(), 6)?; }
-            }
+                Ok(())
+            })?;
         }
         prof.lap(g.as_ref(), 7)?;
         g.nc_zero(at(lay.yl), lat, t)?;
