@@ -616,6 +616,13 @@ fn pf_exact() -> PfExact {
 }
 
 /// `STRATA_NC_PREFILL=0`: no prefill buffer, prompts run TMAX tokens a forward (`step_all`) as before.
+/// `STRATA_NC_ARENA=1` (off by default): `--chunk dynamic` for NemoChonk, any number of slots (see
+/// `GpuModel::arena_possible`). The experts a long prompt's buffer pushes out come back on the copy thread, so it
+/// needs `STRATA_NC_ASYNC_SWAP` on.
+pub(super) fn arena_on() -> bool {
+    std::env::var("STRATA_NC_ARENA").is_ok_and(|v| v == "1") && std::env::var("STRATA_NC_ASYNC_SWAP").map_or(true, |v| v != "0")
+}
+
 pub(super) fn pf_on() -> bool { !std::env::var("STRATA_NC_PREFILL").is_ok_and(|v| v == "0") }
 
 impl GpuModel<'_> {

@@ -450,9 +450,10 @@ impl ExpertCache {
         self.pools.first().map_or(0, |p| p.buf.addr() + self.pools.iter().map(|q| q.buf.len()).sum::<usize>() as u64)
     }
 
-    pub(crate) fn fit_below(&mut self, gpu: &dyn Backend, limit: u64) -> anyhow::Result<(u64, bool)> {
+    pub(crate) fn fit_below(&mut self, m: &Model, gpu: &dyn Backend, limit: u64) -> anyhow::Result<(u64, bool)> {
         anyhow::ensure!(!gpu.beside_active(), "fit_below runs outside a block that splits the queues (beside, batch, a copy block), so its copies share one");
         anyhow::ensure!(self.arena, "fit_below moves the pools of one arena, not separately allocated ones");
+        self.drain(m, gpu)?;
         let Some(base) = self.pools.first().map(|p| p.buf.addr()) else { return Ok((limit, false)) };
         let mut changed = false;
         let (mut out, mut back) = (0, 0);
@@ -518,7 +519,7 @@ impl ExpertCache {
             let stride = self.pools[p].slot_bytes;
             let bound = self.pools.get(p + 1).map_or(limit, |q| q.buf.addr().min(limit));
             if end + stride as u64 > bound { back_why = "the pool strip is full"; break }
-            let restored = match self.restore_slot(gpu, p, end, stride) {
+            let restored = match self.restore_slot(m, gpu, p, end, stride) {
                 Ok(v) => v,
                 Err(e) => { let _ = gpu.sync(); self.sync_dirty(gpu, &dirty)?; return Err(e) }
             };
@@ -549,6 +550,8 @@ impl ExpertCache {
     }
 
     fn evict_put(&mut self, gpu: &dyn Backend, p: usize, il: usize, e: usize, slot: usize) -> anyhow::Result<bool> {
+        // No host cache but a copy thread (NemoChonk): the expert leaves, `restore_slot` uploads it from the model.
+        if self.evict.is_none() && self.up.is_some() { return Ok(true) }
         let Some(ev) = self.evict.as_mut() else { return Ok(false) };
         let stride = self.pools[p].slot_bytes;
         let Some(off) = ev.room(stride) else { return Ok(false) };
@@ -560,7 +563,8 @@ impl ExpertCache {
         Ok(true)
     }
 
-    fn restore_slot(&mut self, gpu: &dyn Backend, p: usize, end: u64, stride: usize) -> anyhow::Result<Option<usize>> {
+    fn restore_slot(&mut self, m: &Model, gpu: &dyn Backend, p: usize, end: u64, stride: usize) -> anyhow::Result<Option<usize>> {
+        if self.evict.is_none() && self.up.is_some() { return self.restore_async(m, p, end, stride); }
         let Some(ev) = self.evict.as_mut() else { return Ok(None) };
         let n = self.n_expert;
         let hot = |il: usize, e: usize| self.counts[il * n + e] + 0.01 * self.long[il * n + e];
@@ -576,6 +580,31 @@ impl ExpertCache {
         self.layers[il].as_mut().unwrap().table[e] = (at / stride) as i32;
         self.pools[p].owner.push((il, e));
         self.pools[p].buf = view;
+        Ok(Some(il))
+    }
+
+    /// `restore_slot` without a host cache: the slot at `end` goes to the pool's hottest expert off the card, its
+    /// upload from the model on the copy thread (the table points at it once it has landed).
+    fn restore_async(&mut self, m: &Model, p: usize, end: u64, stride: usize) -> anyhow::Result<Option<usize>> {
+        let n = self.n_expert;
+        let busy: std::collections::HashSet<usize> = self.inflight.values().map(|&(il, e, ..)| il * n + e).collect();
+        let hot = |i: usize| self.counts[i] + 0.01 * self.long[i];
+        let mut best: Option<usize> = None;
+        for (il, l) in self.layers.iter().enumerate() {
+            let Some(l) = l.as_ref().filter(|l| l.pool == p) else { continue };
+            for e in (0..n).filter(|&e| l.table[e] < 0) {
+                let i = il * n + e;
+                if !busy.contains(&i) && best.is_none_or(|b| hot(i) > hot(b)) { best = Some(i); }
+            }
+        }
+        let Some(i) = best else { return Ok(None) };
+        let (il, e) = (i / n, i % n);
+        let at = (end - self.pools[p].buf.addr()) as usize;
+        let view = Buf::new(self.pools[p].buf.addr(), at + stride, self.pools[p].buf.clone());
+        let base = view.addr() + at as u64;
+        self.pools[p].owner.push((il, e));
+        self.pools[p].buf = view;
+        self.submit_upload(m, il, e, p, at / stride, base)?;
         Ok(Some(il))
     }
 

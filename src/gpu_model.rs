@@ -1639,6 +1639,8 @@ impl<'a> GpuModel<'a> {
         let pf_min = if c.hc_static { nemochonk::pf_chunk(chunk).min(ctx) } else { chunk.min(ctx) };
         let pf_slab_rest = prefill::Scratch::slab_bytes(m, pf_min);
         let auto_cap = auto.map_or(ctx, |(_, cap)| if cap == 0 { ctx } else { cap.min(ctx) });
+        // NemoChonk's chunk tops out where its fixed chunk does (`nemochonk::pf_chunk`).
+        let auto_cap = if c.hc_static { nemochonk::pf_chunk(auto_cap) } else { auto_cap };
         let qsa_rows = auto_cap.max(pf_min).next_multiple_of(64);
         let qsa_reserve = if qsa_on {
             4 * qsa_rows * (c.idx_top_k + QSA_POOL + 1) + 4 * qsa_rows * (ctx / QSA_POOL + 1).div_ceil(32)
@@ -1709,11 +1711,14 @@ impl<'a> GpuModel<'a> {
         let want = prefill::Scratch::slab_bytes(m, pf_max).saturating_sub(pf_slab_rest);
         let ram = crate::memory::available_ram().unwrap_or(0) as usize;
         let share = (crate::memory::total_ram().unwrap_or(0) / 4) as usize;
-        let evict = want.min(ram.saturating_sub(2 << 30)).min(share);
-        if want > 0 && evict == 0 && arena_bytes > pf_slab_rest + (64 << 20) {
+        // NemoChonk parks nothing in RAM (it is the page cache the CPU experts read from): the experts the buffer
+        // pushes out come back from the model file on the copy thread.
+        let nc_drop = c.hc_static;
+        let evict = if nc_drop { 0 } else { want.min(ram.saturating_sub(2 << 30)).min(share) };
+        if want > 0 && evict == 0 && !nc_drop && arena_bytes > pf_slab_rest + (64 << 20) {
             crate::say!("--chunk dynamic: no RAM to park the experts a prompt's buffer pushes out, so this load runs a fixed chunk");
         }
-        if arena_bytes > pf_slab_rest + (64 << 20) && !(want > 0 && evict == 0) {
+        if arena_bytes > pf_slab_rest + (64 << 20) && !(want > 0 && evict == 0 && !nc_drop) {
             match gpu.zeros::<u8>(arena_bytes) {
                 Ok(a) => match ExpertCache::new_in(m, &*gpu, 0, vram_margin, range.start..range.end + (mtp && c.eagle3.is_none()) as usize, Some((&a, ((a.addr() + a.len() as u64 - pf_slab_rest as u64) & !15).saturating_sub(a.addr()) as usize))) {
                     Ok(mut c) => {
@@ -1721,7 +1726,7 @@ impl<'a> GpuModel<'a> {
                         if evict > 0 && evict < want {
                             crate::say!("--chunk dynamic: {} MB of RAM for the experts the prefill buffer pushes out ({} needed; past it a long prompt reads them from the model)", evict >> 20, want >> 20);
                         }
-                        let kept = want > 0 && evict > 0 && c.keep_evicted(&*gpu, evict);
+                        let kept = want > 0 && (nc_drop || evict > 0 && c.keep_evicted(&*gpu, evict));
                         if want > 0 && !kept {
                             crate::say!("--chunk dynamic: no RAM to park the experts a prompt's buffer pushes out, so this load runs a fixed chunk");
                         } else {
@@ -1730,7 +1735,8 @@ impl<'a> GpuModel<'a> {
                             }
                             crate::say!("--chunk dynamic: arena {} MB of VRAM (expert pool {} MB; {} MB kept outside it for the attention buffers of a deep pass), {}; VRAM {} MB free",
                                 a.len() >> 20, c.slot_bytes_total() >> 20, held >> 20,
-                                if kept { format!("host cache {} MB of RAM reserved", evict >> 20) }
+                                if nc_drop { "the experts it pushes out come back from the model file".to_string() }
+                                else if kept { format!("host cache {} MB of RAM reserved", evict >> 20) }
                                 else { "no room to grow the buffer, so no host cache".to_string() },
                                 (&*gpu).mem_info()?.0 >> 20);
                             arena_cache = Some(c);
@@ -2669,7 +2675,10 @@ impl<'a> GpuModel<'a> {
     /// than the resting one.
     pub fn arena_possible(m: &Model, ns: usize) -> bool {
         let c = &m.cfg;
-        c.is_moe() && c.mhc_streams == 0 && !c.hc_static && ns == 1 && m.loras.is_empty()
+        // NemoChonk (`STRATA_NC_ARENA=1`) with any number of slots: its experts leave the arena without a host copy and
+        // come back on the copy thread (`ExpertCache::up`).
+        let nc = c.hc_static && nemochonk::arena_on();
+        c.is_moe() && c.mhc_streams == 0 && (!c.hc_static || nc) && (ns == 1 || nc) && m.loras.is_empty()
             && !crate::expert_cache::map_wanted(m)
             && !std::env::var_os("STRATA_KV_GROW_MOE").is_some_and(|v| v != "0")
     }
@@ -2684,7 +2693,7 @@ impl<'a> GpuModel<'a> {
             if let (Some(arena), Some(cache)) = (q.pf_arena.as_ref(), q.cache.as_mut()) {
                 let end = arena.addr() + arena.len() as u64;
                 let limit = end.saturating_sub(prefill::Scratch::slab_bytes(q.m, chunk) as u64) & !15;
-                let (pools_end, moved) = match cache.fit_below(&*q.gpu, limit) {
+                let (pools_end, moved) = match cache.fit_below(q.m, &*q.gpu, limit) {
                     Ok(v) => v,
                     Err(e) => { let _ = q.gpu.graph_clear(); return Err(e) }
                 };
@@ -2717,7 +2726,7 @@ impl<'a> GpuModel<'a> {
                         None => return Err(e).with_context(|| format!("prefill buffer of {chunk} tokens")),
                         Some(old) => {
                             let want = prefill::Scratch::slab_bytes(q.m, old);
-                            let (pools_end, moved) = match cache.fit_below(&*q.gpu, end.saturating_sub(want as u64) & !15) {
+                            let (pools_end, moved) = match cache.fit_below(q.m, &*q.gpu, end.saturating_sub(want as u64) & !15) {
                                 Ok(v) => v,
                                 Err(e2) => { let _ = q.gpu.graph_clear(); return Err(e2) }
                             };
