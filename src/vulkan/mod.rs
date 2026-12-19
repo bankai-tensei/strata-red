@@ -436,7 +436,12 @@ impl Vk {
     /// The usable GPU with index `device` (`backend::device_order`). Fails with "Vulkan init" (and the reasons) when there is none.
     pub fn new(device: usize) -> anyhow::Result<Vk> {
         let (kv_k_mode, kv_v_mode) = (crate::cuda::kv_k_mode(), crate::cuda::kv_v_mode());
-        ensure!(!(crate::cuda::kv_mode() > 0 && crate::cuda::llama_numerics()), "--kv q8/q4/turbo* does not combine with --llama-numerics (its attention reads f16 KV)");
+        // ponytail: Vulkan turbo gave wrong text on Qwen3-4B (RTX 3060) and its hd 128 prefill needs 64000 B of shared
+        // memory; refused until fixed, `STRATA_VK_TURBO=1` opens it for tests.
+        let ready = |m: u32| m < 4 || m == 7;  // f16, q8, q4, q2 and q5
+        ensure!((ready(kv_k_mode) && ready(kv_v_mode)) || std::env::var_os("STRATA_VK_TURBO").is_some(),
+            "--kv turbo* is not ready on Vulkan yet; use the CUDA backend or --kv q8/q4/q5");
+        ensure!(!(crate::cuda::kv_mode() > 0 && crate::cuda::llama_numerics()), "--llama-numerics requires --kv f16 for both keys and values");
         // RADV hides VK_AMD_device_coherent_memory on RDNA4 (RX 9000) unless this driconf option is set, and without
         // it the GPU caches the CPU expert mailbox: MoE combines miss the worker's answer and wait until they give up.
         // Mesa reads the option from the environment when the device is created; other drivers ignore it.
@@ -706,8 +711,7 @@ impl Inner {
         let buf = unsafe { self.dev.create_buffer(&bi, None) }?;
         let req = unsafe { self.dev.get_buffer_memory_requirements(buf) };
         // Memory the GPU does not cache (AMD flags 0xc0) only when asked for: it would be slow for anything else.
-        let ok = |f: vk::MemoryPropertyFlags, want| f.contains(want) && (f & vk::MemoryPropertyFlags::from_raw(0xc0) & !want).is_empty()
-            && (!f.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL) || want.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL));
+        let ok = |f: vk::MemoryPropertyFlags, want| mem_type_ok(f, want, self.igpu);
         // On an iGPU, device-local and GTT heaps live in the same LPDDR: fall back to HOST if DEVICE heap is full.
         let candidates: Vec<vk::MemoryPropertyFlags> = if wants == DEVICE && self.igpu {
             wants.iter().chain(HOST.iter()).copied().collect()
@@ -1033,7 +1037,7 @@ impl Vk {
     /// rms_norm with rope and (kc, or kvt with v) the K/V store; see rms_norm.comp.
     fn rope_rows(&self, x: u64, x_stride: usize, w: u64, out: u64, n: usize, rows: usize, eps: f32, per: usize, n_rot: usize, step: u64, base: f32, v: u64, kc: u64, vc: u64, kvt: u64) -> anyhow::Result<()> {
         if kc != 0 || (kvt != 0 && v != 0) {
-            let turbo = self.0.kv_k_mode >= 4 || self.0.kv_v_mode >= 4;
+            let turbo = crate::cuda::kv_turbo(self.0.kv_k_mode) || crate::cuda::kv_turbo(self.0.kv_v_mode);
             ensure!(!turbo || n % 128 == 0, "turbo KV cache: head_dim {n} is not a multiple of 128");
         }
         let ts = (base as f64).powf(-2.0 / n_rot as f64);
@@ -1962,7 +1966,7 @@ impl Backend for Vk {
     fn kv_store(&self, k: u64, v: u64, kc: u64, vc: u64, n: usize, t: usize, step: u64, hd: usize) -> anyhow::Result<()> {
         // q8/q4: each subgroup quantizes one 32-value block of one row.
         ensure!((self.0.kv_k_mode == 0 && self.0.kv_v_mode == 0) || (hd % 32 == 0 && n % hd == 0), "quantized KV cache: head_dim {hd} is not a multiple of 32");
-        let turbo = self.0.kv_k_mode >= 4 || self.0.kv_v_mode >= 4;
+        let turbo = crate::cuda::kv_turbo(self.0.kv_k_mode) || crate::cuda::kv_turbo(self.0.kv_v_mode);
         ensure!(!turbo || hd % 128 == 0, "turbo KV cache: head_dim {hd} is not a multiple of 128");
         self.run("kv_store", &[], [(n * t).div_ceil(256), 1, 1], &[&k, &v, &kc, &vc, &step, &(n as u32), &((n * t) as u32), &(hd as u32)])
     }
@@ -2045,6 +2049,15 @@ impl Vk {
     }
 }
 
+/// Does memory type `f` serve an allocation wanted for `want`? Memory the GPU does not cache (AMD flags 0xc0) only
+/// when asked for: it would be slow for anything else. On a discrete GPU a DEVICE_LOCAL type serves no HOST
+/// allocation — it would pin VRAM — but on UMA iGPUs (`igpu`) residency means nothing: the Intel Arc 140T exposes
+/// three types, every one carrying DEVICE_LOCAL and two host-visible, with no plain host-visible type at all.
+fn mem_type_ok(f: vk::MemoryPropertyFlags, want: vk::MemoryPropertyFlags, igpu: bool) -> bool {
+    f.contains(want) && (f & vk::MemoryPropertyFlags::from_raw(0xc0) & !want).is_empty()
+        && (igpu || !f.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL) || want.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))
+}
+
 /// Unique Vulkan heap indices usable by `DEVICE` or `HOST` allocations on an integrated GPU (excluding AMD uncached
 /// flags 0xc0). Matches `Inner::buffer`'s fallback from `DEVICE` to `HOST` on APUs with a small BIOS VRAM carveout.
 fn igpu_heaps(m: &vk::PhysicalDeviceMemoryProperties) -> Vec<usize> {
@@ -2111,6 +2124,27 @@ mod tests {
             heap_index: 1,
         };
         assert_eq!(igpu_heaps(&m), vec![0, 1]);
+    }
+
+    #[test]
+    fn mem_type_ok_serves_host_allocations_from_device_local_types_on_an_intel_uma_igpu() {
+        // Intel Arc 140T (vulkaninfo): one DEVICE_LOCAL heap, three types, every one DEVICE_LOCAL,
+        // two host-visible, no plain host-visible type. A HOST want must not come back empty-handed.
+        let device_local = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+        let coherent = device_local | vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let cached = coherent | vk::MemoryPropertyFlags::HOST_CACHED;
+        assert!(!mem_type_ok(device_local, HOST[0], true)); // not host-visible: unusable for HOST anywhere
+        assert!(!mem_type_ok(coherent, HOST[0], true)); // missing HOST_CACHED
+        assert!(mem_type_ok(cached, HOST[0], true));
+        assert!(mem_type_ok(coherent, HOST[1], true));
+        assert!(mem_type_ok(device_local, DEVICE[0], true));
+        // On a discrete GPU the old rule stands: DEVICE_LOCAL types serve no HOST allocation.
+        assert!(!mem_type_ok(cached, HOST[0], false));
+        assert!(mem_type_ok(
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_CACHED,
+            HOST[0],
+            false
+        ));
     }
 
     #[test]
@@ -2186,4 +2220,3 @@ mod tests {
         }
     }
 }
-

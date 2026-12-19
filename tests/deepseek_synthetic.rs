@@ -152,7 +152,9 @@ pub fn build(path: &std::path::Path, q8: bool) {
     // The Engram table too: a file with Engram metadata and no table does not open.
     write(path, &[("token_embd.weight".into(), vec![N_EMBD as u64, N_VOCAB as u64]), ("per_layer_token_embd.weight".into(), vec![8, 48])], false);
     let cfg = DsConfig::from_gguf(&Gguf::open(path).unwrap()).unwrap();
-    write(path, &cfg.expected_tensors(), q8);
+    let mut tensors = cfg.expected_tensors();
+    for i in 0..cfg.n_layer { tensors.push((format!("blk.{i}.exp_probs_b_vl.bias"), vec![N_EXPERT as u64])); }
+    write(path, &tensors, q8);
     let g = Gguf::open(path).unwrap();
     DsConfig::from_gguf(&g).unwrap().validate(&g).unwrap();
 }
@@ -221,6 +223,23 @@ fn synthetic_gpu_offload_matches_cpu_reference() {
         let w = worst(&ends, &chunked(&g));
         eprintln!("q8={q8} CPU chunked prefill: max |chunked - stepped| = {w:.2e}");
         assert!(w < 1e-4, "q8={q8}: CPU chunked prefill differs from token-by-token by {w}");
+        // The block crosses two chunk boundaries, with a final image row handled as a single step.
+        use rusting_strata::deepseek::forward::IMAGE;
+        let ids = [3, IMAGE, IMAGE, IMAGE, IMAGE, 5, IMAGE];
+        let features: Vec<_> = (1..=5).map(|i| vec![i as f32 * 0.03; N_EMBD]).collect();
+        let mut m = DsModel::new(&g).unwrap();
+        assert!(m.prefill_images(&ids, &features[..4]).is_err());
+        assert!(m.toks.is_empty());
+        set("STRATA_DS_CHUNK", Some("1"));
+        let one = m.prefill_images(&ids, &features).unwrap();
+        m.reset();
+        set("STRATA_DS_CHUNK", Some("3"));
+        let three = m.prefill_images(&ids, &features).unwrap();
+        assert!(three.iter().all(|v| v.is_finite()));
+        assert!(worst(&[one], std::slice::from_ref(&three)) < 1e-4);
+        set("STRATA_DS_CHUNK", None);
+        let image_ref = [three, m.step(7)];
+        drop(m);
         set("STRATA_CPU_REF", None);
 
         let _gpu = common::gpu_lock();
@@ -238,7 +257,10 @@ fn synthetic_gpu_offload_matches_cpu_reference() {
             let gb = extra.map_or(0.0, |e| (plain + e) as f64 / 1e9);
             set("STRATA_DS_GPU_EXPERTS", Some(&format!("{gb}")));
             let m = DsModel::new(&g).unwrap();
-            if mat::dev_info().is_none() { eprintln!("SKIP: no GPU"); drop(m); break; }
+            let Some((_, _, uploaded)) = mat::dev_info() else { eprintln!("SKIP: no GPU"); drop(m); break };
+            let matrices: usize = g.tensors.iter().filter(|(name, t)| t.dims.len() == 2 && !name.ends_with("token_embd.weight") && !name.contains(".indexer."))
+                .map(|(_, t)| g.bytes(t).len()).sum();
+            assert_eq!(uploaded, matrices, "lookup tables should stay on the host");
             drop(m);
             // Attention on the CPU (f32 keys, the bound above) and on the GPU (`mla_attn`, f16 keys).
             for cpu_attn in [true, false] {
@@ -251,6 +273,17 @@ fn synthetic_gpu_offload_matches_cpu_reference() {
                 eprintln!("q8={q8} {label}: {ms:.1} ms, max |gpu - cpu| = {w:.2e} (max |logit| {top:.3}), rel L2 {r:.2e}");
                 let w = if q8 { r } else { w };
                 assert!(w < tol, "q8={q8} {label}: GPU logits differ from CPU by {w} (tolerance {tol})");
+                // Image routing, a chunk boundary inside the image, then decode from its KV state.
+                set("STRATA_DS_CHUNK", Some("3"));
+                let mut model = DsModel::new(&g).unwrap();
+                let backend = mat::dev_info().expect("GPU disappeared").0;
+                let image = [model.prefill_images(&ids, &features).unwrap(), model.step(7)];
+                set("STRATA_DS_CHUNK", None);
+                assert!(image.iter().flatten().all(|v| v.is_finite()));
+                let error = if q8 { rel_l2(&image, &image_ref) } else { worst(&image, &image_ref) };
+                eprintln!("{backend} q8={q8} {label} image and decode error {error:.2e}");
+                assert!(error < tol, "{backend} {label} image error {error} (tolerance {tol})");
+                drop(model);
                 let ch = chunked(&g);
                 let (w, r) = (worst(&ends, &ch), rel_l2(&ch, &ends));
                 eprintln!("q8={q8} {label} chunked prefill: max |gpu - cpu| = {w:.2e}, rel L2 {r:.2e}");
@@ -281,8 +314,14 @@ fn synthetic_gpu_offload_matches_cpu_reference() {
             eprintln!("q8={q8} two GPUs chunked prefill: max |gpu - cpu| = {w:.2e}, rel L2 {r:.2e}");
             assert!(if q8 { r } else { w } < tol_f16, "q8={q8} two GPUs: chunked prefill differs from CPU by {w} / {r}");
         }
-        set("STRATA_DS_DEVICES", None);
+        // Layer 0 is slightly bigger than half the plain weights. The default split rounds to a layer.
+        mat::dev_free();
         set("STRATA_DS_ROOM_GB", None);
+        set("STRATA_DS_GPU_EXPERTS", None);
+        let m = DsModel::new(&g).unwrap();
+        if mat::dev_info().is_some() { assert_eq!(m.attn_cards(), [0, 1]); }
+        drop(m);
+        set("STRATA_DS_DEVICES", None);
         mat::dev_free();
         set("STRATA_DS_GPU", None);
         set("STRATA_DS_GPU_EXPERTS", None);

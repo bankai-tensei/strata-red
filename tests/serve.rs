@@ -2044,3 +2044,139 @@ fn serve_router_dedup_per_model_image_and_load_validation() {
     let _ = std::fs::remove_dir_all(&dir);
     r.unwrap();
 }
+
+/// A chat naming a router section must load its file even if an earlier section uses that name as a file stem.
+#[test]
+fn serve_router_section_name_beats_filename() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::time::Duration;
+
+    let dir = std::env::temp_dir().join(format!("strata-router-chat-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let router = dir.join("router.toml");
+    let legacy = "[legacy]\nmodel = 'fast.gguf'\n";
+    let fast = "[fast]\nmodel = 'new.gguf'\n";
+    for config in [[fast, legacy], [legacy, fast]] {
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["fast.gguf", "new.gguf"] { std::fs::write(dir.join(f), b"GGUFjunk").unwrap(); }
+        std::fs::write(&router, config.concat()).unwrap();
+        let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let key = "root-0123456789abcdef";
+        let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
+            .args(["serve", "--router"]).arg(&router).args(["--addr", &addr.to_string(), "--api-key", key, "--models-dir"]).arg(&dir)
+            .stderr(std::process::Stdio::null()).spawn().unwrap();
+        let result = std::panic::catch_unwind(|| {
+            let mut c = (0..100).find_map(|_| TcpStream::connect_timeout(&addr, Duration::from_millis(100)).ok()
+                .or_else(|| { std::thread::sleep(Duration::from_millis(50)); None })).expect("server up");
+            c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            c.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+            let body = r#"{"model":"fast","messages":[{"role":"user","content":"Hello"}],"max_tokens":1}"#;
+            write!(c, "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            let mut s = String::new();
+            c.read_to_string(&mut s).unwrap();
+            // Both dummy files fail to load. The error identifies which one the server tried.
+            let (head, body) = s.split_once("\r\n\r\n").unwrap();
+            let v: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert!(head.starts_with("HTTP/1.1 503 ") && v["error"]["message"].as_str().is_some_and(|m| m.starts_with("loading new:")), "{config:?}: {s}");
+        });
+        let _ = p.kill();
+        let _ = p.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        result.unwrap();
+    }
+}
+
+/// RFC 9110 media types are ASCII case-insensitive and exact (not prefix matches).
+#[test]
+fn content_type_matches_exact_media_type_case_insensitively() {
+    let parse = |ct: &str| {
+        let raw = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: {ct}\r\nContent-Length: 2\r\n\r\n{{}}");
+        read_request(&mut raw.as_bytes()).unwrap()
+    };
+    for ct in ["application/json", "Application/JSON", "APPLICATION/JSON; charset=utf-8", "application/json ; charset=UTF-8"] {
+        let r = parse(ct);
+        assert!(r.json && !r.form, "{ct}: json={} form={}", r.json, r.form);
+    }
+    for ct in ["application/json-patch+json", "application/jsonl", "text/plain"] {
+        let r = parse(ct);
+        assert!(!r.json && !r.form, "{ct}: json={} form={}", r.json, r.form);
+    }
+    let form = parse("Application/X-WWW-Form-Urlencoded; charset=UTF-8");
+    assert!(!form.json && form.form);
+}
+
+/// Sampling parameters must stay finite and inside their documented range after casting to `f32`.
+#[test]
+fn chat_request_rejects_f32_overflow_underflow_and_endpoint_rounding() {
+    let mk = |extra: &str| format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],{extra}}}"#);
+    for extra in [
+        r#""temperature": 1e39"#,
+        r#""think_temperature": 1e39"#,
+        r#""answer_temperature": 1e39"#,
+        r#""top_p": 1e-50"#,
+        r#""repeat_penalty": 1e-50"#,
+        r#""dry_base": 1.00000001"#,
+        // A value outside the request range must not round back into it.
+        r#""top_p": 1.00000001"#,
+        r#""repeat_penalty": 5.00000001"#,
+        r#""temperature": -1e-50"#,
+    ] {
+        assert!(chat_request(mk(extra).as_bytes()).is_err(), "{extra} should be rejected");
+    }
+    let ok = chat_request(mk(r#""temperature": 0.0, "top_p": 1.0, "repeat_penalty": 5.0, "dry_base": 1.0001"#).as_bytes()).unwrap();
+    assert_eq!(ok.temperature, Some(0.0));
+    assert_eq!(ok.top_p, Some(1.0));
+    assert_eq!(ok.repeat_penalty, Some(5.0));
+    assert!(ok.dry_base.unwrap() > 1.0);
+}
+
+/// Inline `GET /slots` at `--parallel 1` distinguishes unloaded/loading/asleep (503), loaded CPU/own backend without
+/// slot state (501), and loaded GPU slots (200 with live `is_processing` and customer-key filtering).
+#[test]
+fn inline_slots_reply_matches_model_state_and_owner_filter() {
+    use rusting_strata::serve::{SlotSnapshot, Stats, inline_slots_reply};
+    let admin = Who { name: "admin".into(), id: 0, admin: true };
+    let owner7 = Who { name: "k7".into(), id: 7, admin: false };
+    let owner9 = Who { name: "k9".into(), id: 9, admin: false };
+
+    let (st, v) = inline_slots_reply(&Stats::default(), Some(&admin));
+    assert_eq!(st, "503 Service Unavailable");
+    assert_eq!(v["error"]["message"], "no model loaded");
+
+    let mut loading = Stats::default();
+    loading.unload(Some("m".into()));
+    assert_eq!(inline_slots_reply(&loading, Some(&admin)).0, "503 Service Unavailable");
+
+    let mut asleep = Stats::default();
+    asleep.model = Some("m".into());
+    asleep.unloaded = true;
+    assert_eq!(inline_slots_reply(&asleep, Some(&admin)).0, "503 Service Unavailable");
+
+    let mut cpu = Stats::default();
+    cpu.model = Some("m".into());
+    let (st, v) = inline_slots_reply(&cpu, Some(&admin));
+    assert_eq!(st, "501 Not Implemented");
+    assert_eq!(v["error"]["type"], "not_supported_error");
+
+    let mut gpu = Stats::default();
+    gpu.model = Some("m".into());
+    gpu.busy = 1;
+    gpu.slot_list = vec![SlotSnapshot {
+        id: 0, n_ctx: 4096, is_processing: false, n_ctx_processed: 42,
+        n_cache_tokens: 42, owner: 7, search_start: 0, n_evaluated_tokens: 0,
+    }];
+    let (st, v) = inline_slots_reply(&gpu, Some(&admin));
+    assert_eq!(st, "200 OK");
+    assert_eq!(v["n_slots"], 1);
+    assert_eq!(v["slots"][0]["is_processing"], true);
+    assert_eq!(v["slots"][0]["n_cache_tokens"], 42);
+
+    let (st, v) = inline_slots_reply(&gpu, Some(&owner7));
+    assert_eq!(st, "200 OK");
+    assert_eq!(v["slots"].as_array().unwrap().len(), 1);
+
+    let (st, v) = inline_slots_reply(&gpu, Some(&owner9));
+    assert_eq!(st, "200 OK");
+    assert!(v["slots"].as_array().unwrap().is_empty());
+}
