@@ -70,6 +70,41 @@ impl WeightArena {
     }
 }
 
+impl WeightArena {
+    /// Tensors of one type, width and scale uploaded back to back in one slice, so one GEMV over the whole covers all
+    /// their rows (each row's bytes as `upload` places them): the whole, then a view of each. None when the arena is
+    /// off, they differ, or together they are too big for a chunk.
+    pub(crate) fn upload_cat(&self, gpu: &dyn Backend, ts: &[Tensor]) -> anyhow::Result<Option<(GpuTensor, Vec<GpuTensor>)>> {
+        let Some(t0) = ts.first() else { return Ok(None) };
+        let same = ts.iter().all(|t| t.ty == t0.ty && t.cols == t0.cols && t.scale == t0.scale && upload_type(t.ty) == t.ty);
+        let total: usize = ts.iter().map(|t| t.data.len()).sum();
+        if !self.on || !same || total >= CHUNK / 2 { return Ok(None); }
+        let len = total.next_multiple_of(CHUNK_ALIGN);
+        let mut chunks = self.chunks.borrow_mut();
+        let (i, off) = match chunks.iter().enumerate().find_map(|(i, (b, used))| offset_in(b.len(), *used, len).map(|o| (i, o))) {
+            Some(f) => f,
+            None => {
+                chunks.push((gpu.alloc(CHUNK)?, 0));
+                (chunks.len() - 1, 0)
+            }
+        };
+        let (chunk, used) = &mut chunks[i];
+        let base = chunk.addr() + off as u64;
+        *used = off + len;
+        let mut views = Vec::with_capacity(ts.len());
+        let mut o = 0u64;
+        for t in ts {
+            let v = Buf::new(base + o, t.data.len(), chunk.clone());
+            gpu.htod(t.data, &v, 0)?;
+            views.push(GpuTensor::new(t.ty, t.rows, t.cols, v).with_scale(t.scale));
+            o += t.data.len() as u64;
+        }
+        let rows = ts.iter().map(|t| t.rows).sum();
+        let all = GpuTensor::new(t0.ty, rows, t0.cols, Buf::new(base, total, chunk.clone())).with_scale(t0.scale);
+        Ok(Some((all, views)))
+    }
+}
+
 #[test]
 fn a_tensor_fits_in_the_rest_of_a_chunk() {
     assert_eq!(offset_in(CHUNK, 0, 1000), Some(0));

@@ -88,21 +88,22 @@ fn adjust_cpu_frac(frac: f64, cpu: std::time::Duration, gpu: std::time::Duration
 
 /// Float offsets into the scratch slab (each region holds `chunk` rows). Mixer and FFN regions alias, and so do the
 /// hyper-connection read and PLE temporaries (`xn` .. `pv`), which run outside both.
+#[derive(Default)]
 struct Lay { h: usize, a: usize, b: usize, c: usize, d: usize, e: usize, rl: usize, wts: usize, ge: usize, ye: usize, shg: usize, shy: usize, sg: usize, hr: usize,
              xn: usize, lo: usize, hg: usize, pk: usize, pq: usize, pg: usize, pn: usize, pv: usize, inj: usize, mix: usize, mo: usize, emb: usize }
 
 pub(super) struct Scratch {
     pub chunk: usize,
     lay: Lay,
-    slab: Buf,
+    pub(super) slab: Buf,
     /// `[chunk, 3 * n_embd]` hidden states captured before EAGLE3 `extract_layers`.
     feat: Option<Buf>,
     /// `[chunk, n_ids * n_embd]` post-layer hidden states captured for DFlash `target_layer_ids`.
     dflash_feat: Option<Buf>,
     /// ids | xrow | inv, `chunk * k` each.
     ints: Buf,
-    tiles: Buf,
-    staging: Buf,
+    pub(super) tiles: Buf,
+    pub(super) staging: Buf,
 }
 
 struct Plan { lay: Lay, total: usize, feat: usize, dflash_feat: usize, ints: usize, tiles: usize, staging: usize }
@@ -122,6 +123,12 @@ fn plan(m: &Model, chunk: usize) -> Plan {
         stage_bytes = stage_bytes.max(b);
     }
     let (ne, k) = (c.n_embd, c.n_expert_used.max(1));
+    if c.hc_static {
+        // NemoChonk: its own slab layout (`nemochonk::pf_lay`); the tiles and the staging as below.
+        let n_tiles = 3 * (chunk * k / GEMM_BM + 2 * c.n_expert);
+        return Plan { lay: Lay::default(), total: super::nemochonk::pf_lay(m, chunk).total, feat: 0, dflash_feat: 0,
+                      ints: 4 * chunk * k, tiles: 2 * n_tiles, staging: if c.is_moe() { STAGE_GROUPS * STAGE * stage_bytes } else { 0 } };
+    }
     let (nv, kv, channels) = (c.ssm_dt_rank, c.n_head_kv * c.head_dim, c.ssm_d_inner + 2 * c.ssm_n_group * c.ssm_d_state);
     let q = c.n_head * c.head_dim;
     let hd = c.hc_n.max(1) * ne;
@@ -302,6 +309,7 @@ impl GpuModel<'_> {
         let h = s.bufs["h"].addr();
         // `prefill_chunk` leaves the last hidden state in row 0 of `x`, as after `step` (the MTP draft reads it).
         match (&s.output_norm, &s.output_hc) {
+            (Some(on), _) if s.m.cfg.hc_static => s.head_nc(on, 1)?,
             (Some(on), _) => g.rms_norm(s.x.addr(), 0, on.ptr, h, 0, ne, 1, s.m.cfg.eps)?,
             (None, Some(hr)) => s.hc_read(hr, s.x.addr(), 1, &s.hc_at(), None)?,
             _ => unreachable!(),
@@ -706,6 +714,10 @@ impl GpuModel<'_> {
                         out: Option<&mut HandOut>) -> anyhow::Result<()> {
         let chunk = match self.pf.as_ref() { Some(p) => p.chunk, None => anyhow::bail!("prefill pass without a prefill buffer") };
         anyhow::ensure!(toks.len() <= chunk, "prefill pass of {} tokens into a buffer of {chunk}", toks.len());
+        if self.m.cfg.hc_static {
+            anyhow::ensure!(input.is_none() && rows.is_none() && out.is_none() && self.next.is_none(), "NemoChonk prefill: one part, one sequence");
+            return self.prefill_chunk_nc(toks);
+        }
         let tl0 = std::time::Instant::now();
         self.dflash_commit_ctx()?;
         if let Some((_, first)) = &self.pf_mrope {
@@ -1153,6 +1165,7 @@ impl GpuModel<'_> {
             if dense.is_some() { rot(h, ne, 0, t)?; }
             pp.mark(&**g, pf_prof::POST)?;
             match &ly.ffn {
+                Ffn::None => unreachable!("a NemoChonk block runs in layer_nc"),
                 Ffn::Dense { gate, up, down } => {
                     g.gemm_dense(gate, t, hm, ne, at(l.ge), c.n_ff, bf)?;
                     g.gemm_dense(up, t, hm, ne, at(l.ge), c.n_ff, 1 | SAME_X | bf)?;

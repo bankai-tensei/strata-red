@@ -42,6 +42,12 @@ const FLINT_RE: [&str; 3] = [
 /// llama.cpp `LLAMA_VOCAB_PRE_TYPE_RAON` (KRAFTON Raon-1 mini): CJK runs, space-joined words, 3-digit groups, NFC normalized.
 const RAON_RE: &str = " ?[\u{4e00}-\u{9fa5}\u{3040}-\u{309f}\u{30a0}-\u{30ff}]+| ?(?:(?:(?![\u{4e00}-\u{9fa5}\u{3040}-\u{309f}\u{30a0}-\u{30ff}])\\p{L})\\p{M}*)+(?: (?:(?:(?![\u{4e00}-\u{9fa5}\u{3040}-\u{309f}\u{30a0}-\u{30ff}])\\p{L})\\p{M}*)+)*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 
+/// llama.cpp `LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3` (Mistral NemoChonk), byte for byte: tekken with digits in right-aligned
+/// groups of three. Not the tokenizer.json form (`[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+`): llama.cpp
+/// spells "upper" as a letter or mark that is not a-z and "lower" as one that is not A-Z, so a non-ASCII letter of
+/// either case is both (`aÉb` is one piece here, `a` + `Éb` in tokenizer.json). The token ids follow llama.cpp.
+const TEKKEN_NUM3_RE: &str = r"[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+|[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
 pub struct Tokenizer {
     inner: tokenizers::Tokenizer,
     eos: Vec<u32>,
@@ -94,6 +100,7 @@ impl Tokenizer {
             "glm4" | "glm5" | "chatglm-bpe" => &[GLM4_RE],
             "inkling2" | "gigachat4" => &[GPT4O_RE],
             "raon" => &[RAON_RE],
+            "tekken-num3" => &[TEKKEN_NUM3_RE],
             _ => bail!("unsupported pre-tokenizer '{pre}'"),
         };
         let strs = |k: &str| -> anyhow::Result<Vec<String>> {
@@ -107,8 +114,8 @@ impl Tokenizer {
             .collect::<anyhow::Result<Vec<_>>>()?;
         let vocab: HashMap<String, u32> = tokens.iter().enumerate().map(|(i, t)| (t.clone(), i as u32)).collect();
         let merges = known_merges(&vocab, merges);
-        // llama.cpp `qwen4`: the QWEN35 split, and a piece already in the vocabulary is one token (`ignore_merges`).
-        let bpe = BPE::builder().vocab_and_merges(vocab, merges).ignore_merges(pre == "qwen4").build().map_err(|e| anyhow!("{e}"))?;
+        // llama.cpp `qwen4` and `tekken-num3`: a piece already in the vocabulary is one token (`ignore_merges`).
+        let bpe = BPE::builder().vocab_and_merges(vocab, merges).ignore_merges(matches!(pre, "qwen4" | "tekken-num3")).build().map_err(|e| anyhow!("{e}"))?;
 
         let mut inner = tokenizers::Tokenizer::new(bpe);
         if pre == "raon" {
@@ -241,6 +248,106 @@ impl Tokenizer {
 
 #[cfg(test)]
 mod tests {
+    use super::Tokenizer;
+
+    /// The tokenizer of the NemoChonk GGUF in `STRATA_NEMOCHONK` (default: the local Q3_K_M file), loaded once. Only
+    /// the header is read (`Gguf::head`), not the 45 GB of weights. `None` when the file is missing.
+    fn nemochonk() -> Option<&'static Tokenizer> {
+        static TOK: std::sync::OnceLock<Option<Tokenizer>> = std::sync::OnceLock::new();
+        TOK.get_or_init(|| {
+            let p = std::env::var_os("STRATA_NEMOCHONK").map(std::path::PathBuf::from).unwrap_or_else(|| {
+                std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
+                    .join("models/NemoChonk-Nano-95B-A7B-GGUF/NemoChonk-Nano-95B-A7B-Preview-Q3_K_M.gguf")
+            });
+            if !p.exists() { eprintln!("SKIP: no NemoChonk GGUF at {} (STRATA_NEMOCHONK)", p.display()); return None; }
+            Some(Tokenizer::from_gguf(&crate::gguf::Gguf::head(&p).unwrap()).unwrap())
+        }).as_ref()
+    }
+
+    /// `tools/nemochonk_ref/tokens.json`: ids from llama.cpp's `llama-tokenize --no-bos` (`gen_tokens.py`).
+    fn nemochonk_fixtures() -> Vec<(String, Vec<u32>)> {
+        let v: serde_json::Value = serde_json::from_str(include_str!("../tools/nemochonk_ref/tokens.json")).unwrap();
+        v.as_array().unwrap().iter().map(|e| (e["text"].as_str().unwrap().to_string(),
+            e["ids"].as_array().unwrap().iter().map(|i| i.as_u64().unwrap() as u32).collect())).collect()
+    }
+
+    /// tekken-num3 pre-tokenizer, ignore_merges and the 1000 control tokens give llama.cpp's ids for every fixture.
+    #[test]
+    fn nemochonk_tekken_ids_match_llama_cpp() {
+        let Some(tok) = nemochonk() else { return };
+        let fx = nemochonk_fixtures();
+        let bad: Vec<_> = fx.iter().filter_map(|(t, want)| {
+            let got = tok.encode(t).unwrap();
+            (&got != want).then(|| format!("{t:?}\n  ours  {got:?}\n  llama {want:?}"))
+        }).collect();
+        eprintln!("nemochonk fixtures: {}/{} match llama-tokenize", fx.len() - bad.len(), fx.len());
+        assert!(bad.is_empty(), "{} of {} differ:\n{}", bad.len(), fx.len(), bad.join("\n"));
+    }
+
+    /// Decoding gives the text back, special tokens included; the byte pieces of a character split over byte-level
+    /// tokens join back into it.
+    #[test]
+    fn nemochonk_decode_round_trip() {
+        let Some(tok) = nemochonk() else { return };
+        let mut split_chars = 0;
+        for (t, ids) in nemochonk_fixtures() {
+            assert_eq!(tok.decode(&ids).unwrap(), t);
+            let bytes: Vec<u8> = ids.iter().flat_map(|&i| tok.token_bytes(i).to_vec()).collect();
+            assert_eq!(bytes, t.as_bytes(), "{t:?}");
+            split_chars += ids.iter().filter(|&&i| !tok.is_special(i) && std::str::from_utf8(tok.token_bytes(i)).is_err()).count();
+        }
+        // The rare CJK and hieroglyph fixture has no whole-character tokens: some pieces are partial UTF-8.
+        assert!(split_chars > 0);
+        // Every byte has its own token (ids 1000-1255), so control characters and unassigned code points round-trip.
+        for b in 0..=255u32 {
+            assert_eq!(tok.token_bytes(1000 + b), [b as u8]);
+        }
+        let s = "\u{1}\u{7f}\u{80}\u{ff}\u{fffd}\u{10ffff}";
+        assert_eq!(tok.decode(&tok.encode(s).unwrap()).unwrap(), s);
+    }
+
+    /// BOS 1 / EOS 2, the think and settings markers are single control tokens, and a rendered prompt that starts
+    /// with `<s>` gets exactly one BOS (`encode` adds none; `encode_special` adds one to plain text).
+    #[test]
+    fn nemochonk_specials_and_bos() {
+        let Some(tok) = nemochonk() else { return };
+        assert_eq!(tok.eos_ids(), vec![2]);
+        for (t, id) in [("<s>", 1), ("</s>", 2), ("[INST]", 3), ("[/INST]", 4), ("[TOOL_CALLS]", 9), ("[SYSTEM_PROMPT]", 17),
+                        ("[ARGS]", 32), ("[THINK]", 34), ("[/THINK]", 35), ("[MODEL_SETTINGS]", 36), ("[/MODEL_SETTINGS]", 37)] {
+            assert_eq!(tok.token_id(t), Some(id), "{t}");
+            assert!(tok.is_special(id));
+            assert_eq!(tok.encode(t).unwrap(), vec![id]);
+        }
+        let ids = tok.encode("<s>[INST]hi[/INST]").unwrap();
+        assert_eq!(ids.iter().filter(|&&i| i == 1).count(), 1);
+        assert_eq!(ids[0], 1);
+        assert_eq!(tok.encode_special("hi", true).unwrap()[0], 1);
+        assert_eq!(tok.encode_special("hi", false).unwrap(), tok.encode("hi").unwrap());
+    }
+
+    /// A rendered NemoChonk prompt: one BOS, the markers as control tokens, user text as text. The budget close is
+    /// token 35 alone, the wrap-up its sentence then 35, and both decode back to their text.
+    #[test]
+    fn nemochonk_rendered_prompt_and_budget_close() {
+        use crate::chat::{Msg, Template, ThinkClose, think_close_text, think_tags, MISTRAL_THINK, THINK_WRAP_UP_SENTENCE};
+        let Some(tok) = nemochonk() else { return };
+        assert_eq!(think_tags(tok), MISTRAL_THINK);
+        let t = Template::Mistral { effort: None };
+        let p = t.render(&[Msg::new("system", "S"), Msg::new("user", "Hi")], &[], true, false, true);
+        let ids = tok.encode(&p).unwrap();
+        assert_eq!(ids.iter().filter(|&&i| i == 1).count(), 1);
+        assert_eq!(&ids[..2], &[1, 17]);
+        assert_eq!(*ids.last().unwrap(), 4);
+        assert!(ids.contains(&36) && ids.contains(&37) && ids.contains(&3));
+        assert_eq!(tok.decode(&ids).unwrap(), p);
+        assert_eq!(tok.encode(&think_close_text(ThinkClose::Close, "[/THINK]", "x", true)).unwrap(), vec![35]);
+        let wrap = think_close_text(ThinkClose::WrapUp, "[/THINK]", "x", true);
+        let ids = tok.encode(&wrap).unwrap();
+        assert_eq!(ids.iter().filter(|&&i| i == 35).count(), 1);
+        assert_eq!(*ids.last().unwrap(), 35);
+        assert_eq!(tok.decode(&ids[..ids.len() - 1]).unwrap(), THINK_WRAP_UP_SENTENCE);
+    }
+
     #[test]
     fn gpt2_byte_map_is_the_inverse() {
         assert_eq!(super::gpt2_byte('a'), Some(b'a'));

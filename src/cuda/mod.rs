@@ -20,7 +20,9 @@ pub(crate) const QTYPES: [GgmlType; 30] = {
     use GgmlType::*;
     [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, NVFP4]
 };
-pub(crate) const KERNELS: [&str; 100] = [
+pub(crate) const KERNELS: [&str; 113] = [
+    "nc_hc_read", "nc_hc_write", "nc_relu2", "nc_relu2_q", "nc_zero", "nc_deltaprod", "nc_norm_gate", "nc_layer_norm", "nc_dsa_key", "nc_dsa_score",
+    "nc_dsa_select", "nc_moe_route", "nc_kv_store_rows",
     "lora_a", "lora_b", "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_score_s", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
     "hc_mix_q", "hc_write_norm", "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_state",
     "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "attn_prefill_gather", "quant_q8", "gemm_splitk_sum", "x_to_f16",
@@ -2736,6 +2738,93 @@ impl Backend for Gpu {
     fn moe_route(&self, p: u64, n: usize, k: usize, extra_scale: f32, table: u64, ids: u64, wts: u64, slots: u64, wh: u64, h: u64, mb: u64, nh: usize, h_off: usize, step: u64, t: usize, pid: u64, sigmoid: bool, hid: u64, hmin: i32) -> anyhow::Result<()> {
         anyhow::ensure!(n <= 512 && k <= 32, "moe_route: {n} experts, top {k}");
         launch!(self, "moe_route", cfg((1, 1), 256, 0), p, n as i32, k as i32, extra_scale, table, ids, wts, slots, wh, h, mb, nh as i32, h_off as i32, step, t as i32, pid, sigmoid as i32, hid, hmin);
+        Ok(())
+    }
+
+    // NemoChonk: the HIP wrappers' launches (compiled, untested on CUDA).
+    fn nc_kv_store_rows(&self, k: u64, v: u64, kvt: u64, n: usize, step: u64, hd: usize, rows: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(self.kv_k_mode < 4 && self.kv_v_mode < 4, "nc_kv_store_rows: TurboQuant KV is not supported");
+        launch!(self, "nc_kv_store_rows", cfg((n.div_ceil(256) as u32, rows as u32), 256, 0), k, v, kvt, n as i32, step, hd as i32);
+        Ok(())
+    }
+
+    fn nc_hc_read(&self, r: u64, w: u64, out: u64, n: usize, hc: usize, nt: usize) -> anyhow::Result<()> {
+        launch!(self, "nc_hc_read", cfg((n.div_ceil(256) as u32, nt as u32), 256, 0), r, w, out, n as i32, hc as i32);
+        Ok(())
+    }
+
+    fn nc_hc_write(&self, r: u64, mix: u64, w: u64, u: u64, u2: u64, n: usize, hc: usize, nt: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(hc <= 4, "nc_hc_write: {hc} streams");
+        launch!(self, "nc_hc_write", cfg((n.div_ceil(256) as u32, nt as u32), 256, 0), r, mix, w, u, u2, n as i32, hc as i32);
+        Ok(())
+    }
+
+    fn nc_relu2(&self, x: u64, n: usize, c: f32) -> anyhow::Result<()> {
+        launch!(self, "nc_relu2", Self::grid(n), x, n as i32, c);
+        Ok(())
+    }
+
+    fn nc_relu2_q(&self, x: u64, n: usize, rows: usize, c: f32, xq: u64) -> anyhow::Result<u64> {
+        if llama_numerics() || n % 32 != 0 || xq == 0 {
+            self.nc_relu2(x, n * rows, c)?;
+            return Ok(0);
+        }
+        launch!(self, "nc_relu2_q", cfg((n.div_ceil(256) as u32, rows as u32), 32, 0), x, n as i32, c, xq);
+        Ok(xq)
+    }
+
+    fn nc_zero(&self, x: u64, n: usize, rows: usize) -> anyhow::Result<()> {
+        launch!(self, "nc_zero", cfg((n.div_ceil(256) as u32, rows as u32), 256, 0), x, n as i32);
+        Ok(())
+    }
+
+    fn nc_deltaprod(&self, y: u64, s: u64, beta: u64, alpha: u64, dtb: u64, a: u64, o: u64, nk: usize, nv: usize, dk: usize, dv: usize,
+                    p: usize, scale: f32, l2eps: f32, t: usize, ych: usize, tab: u64, rows: usize) -> anyhow::Result<()> {
+        let rb = 8 * (512 / dk.max(1));
+        anyhow::ensure!(matches!(dk, 64 | 128 | 256) && (1..=4).contains(&p) && (1 + p) * dk <= 1280 && dv % (512 / dk) == 0,
+            "nc_deltaprod: head dims {dk}/{dv}, {p} steps unsupported");
+        let rows = if tab != 0 { rows } else { 1 };
+        let c = LaunchConfig { grid_dim: (nv as u32, dv.div_ceil(rb) as u32, rows as u32), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        launch!(self, "nc_deltaprod", c, y, s, beta, alpha, dtb, a, o, nk as i32, nv as i32, dk as i32, dv as i32, p as i32, scale, l2eps,
+                if tab != 0 { 1i32 } else { t as i32 }, ych as i32, tab);
+        Ok(())
+    }
+
+    fn nc_norm_gate(&self, o: u64, w: u64, z: u64, n: usize, heads: usize, wh: usize, eps: f32, xq: u64) -> anyhow::Result<u64> {
+        let xq = if llama_numerics() || n % 32 != 0 { 0 } else { xq };
+        launch!(self, "nc_norm_gate", cfg((heads as u32, 1), 128, 0), o, w, z, n as i32, wh.max(1) as i32, eps, xq);
+        Ok(xq)
+    }
+
+    fn nc_layer_norm(&self, x: u64, xs: usize, w: u64, b: u64, out: u64, os: usize, n: usize, rows: usize, eps: f32) -> anyhow::Result<()> {
+        launch!(self, "nc_layer_norm", cfg((rows as u32, 1), 256, 0), x, xs as i32, w, b, out, os as i32, n as i32, eps);
+        Ok(())
+    }
+
+    fn nc_dsa_key(&self, raw: u64, w: u64, b: u64, ik: u64, step: u64, d: usize, rows: usize, eps: f32, tab: u64) -> anyhow::Result<()> {
+        anyhow::ensure!(d % 32 == 0 && d <= 1024, "nc_dsa_key: key size {d}");
+        launch!(self, "nc_dsa_key", cfg((rows as u32, 1), d as u32, 0), raw, w, b, ik, step, d as i32, eps, tab);
+        Ok(())
+    }
+
+    fn nc_dsa_score(&self, iq: u64, iw: u64, ik: u64, score: u64, step: u64, nh: usize, wsc: f32, nbs: usize, top: usize, rows: usize,
+                    cells: usize, tab: u64) -> anyhow::Result<()> {
+        anyhow::ensure!(nh <= 8, "nc_dsa_score: {nh} indexer heads");
+        let bx = cells.div_ceil(8).clamp(1, 4 * self.sms.max(1));
+        launch!(self, "nc_dsa_score", cfg((bx as u32, rows as u32), 256, 0), iq, iw, ik, score, step, nh as i32, wsc, nbs as i32, top as i32, tab);
+        Ok(())
+    }
+
+    fn nc_dsa_select(&self, score: u64, sel: u64, heap: u64, step: u64, nbs: usize, top: usize, sst: usize, rows: usize, tab: bool) -> anyhow::Result<()> {
+        launch!(self, "nc_dsa_select", cfg((rows as u32, 1), 1024, 0), score, sel, heap, step, nbs as i32, top as i32, sst as i32, tab as i32);
+        Ok(())
+    }
+
+    fn nc_moe_route(&self, p: u64, n: usize, k: usize, extra_scale: f32, table: u64, ids: u64, wts: u64, slots: u64, wh: u64, h: u64, mb: u64,
+                    nh: usize, h_off: usize, step: u64, t: usize, pid: u64, hid: u64, hmin: i32, bias: u64, space: i32) -> anyhow::Result<()> {
+        anyhow::ensure!(n <= 512 && k <= 32, "nc_moe_route: {n} experts, top {k}");
+        launch!(self, "nc_moe_route", cfg((1, 1), 256, 0), p, n as i32, k as i32, extra_scale, table, ids, wts, slots, wh, h, mb,
+                nh as i32, h_off as i32, step, t as i32, pid, hid, hmin, bias, space);
         Ok(())
     }
 
