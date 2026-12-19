@@ -1,10 +1,11 @@
-# Builds Linux and Windows binaries when a version tag (v1.2.0, ...) is pushed and attaches them to a draft release,
-# which is published by hand. After both binaries are up, the crate goes to crates.io (CARGO_REGISTRY_TOKEN). CUDA kernels compile at run time through NVRTC and the Vulkan shaders are committed,
-# so the build needs neither the CUDA toolkit nor a Vulkan SDK.
+# Strata-Red: builds Linux and Windows binaries when a release tag (strata-red-v1.8.6, ...) is pushed and attaches
+# them to a draft release, which is published by hand. Nothing goes to crates.io: this fork must never publish as
+# rustingstrata (upstream's crate). CUDA kernels compile at run time through NVRTC, HIP kernels through hiprtc, and
+# the Vulkan shaders are committed, so the build needs neither the CUDA toolkit, ROCm nor a Vulkan SDK.
 name: release
 on:
   push:
-    tags: ['v*']
+    tags: ['strata-red-v*']
 permissions: {}
 jobs:
   draft:
@@ -22,10 +23,10 @@ jobs:
         include:
           - os: ubuntu-22.04  # the oldest glibc the binary will need
             bin: rustingstrata
-            asset: rustingstrata-linux-x86_64
+            asset: strata-red-linux-x86_64
           - os: windows-latest
             bin: rustingstrata.exe
-            asset: rustingstrata-windows-x86_64.exe
+            asset: strata-red-windows-x86_64.exe
     runs-on: ${{ matrix.os }}
     permissions:
       contents: write
@@ -47,20 +48,3 @@ jobs:
           cp target/release/${{ matrix.bin }} ${{ matrix.asset }}
           gh release upload "$GITHUB_REF_NAME" ${{ matrix.asset }} --repo "$GITHUB_REPOSITORY"
         shell: bash
-  crate:
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - run: rustup update stable
-      # The verify build runs dependency build scripts, so it has no token; the upload step compiles nothing.
-      - run: cargo package --locked
-        env:
-          RUSTFLAGS: -C target-cpu=x86-64-v3
-      - env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish --locked --no-verify
