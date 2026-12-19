@@ -326,6 +326,10 @@ the thinking does not end on one). `--thinking-close wrap-up` inserts the senten
 \n\nI have thought about this long enough; time to give my answer.\n</think>\n\n
 ```
 
+A template that renders `</think>` without newlines around it (Qwen4) gets a bare `</think>`, and the sentence ends on
+`</think>` too, so the next turn's history repeats the reply's tokens. A model whose thinking ends with a control token
+(NemoChonk's `[/THINK]`) gets that token alone, or the sentence and the token, with nothing after it.
+
 It waits until the text so far ends on a whole character and not on part of `</think>`. The sentence stays in the
 reasoning (`reasoning_content`, the Anthropic `thinking` block), and the answer follows. Its tokens count in the reply
 and in `max_tokens`. When the reply has no room left after it for one more token, nothing is inserted and the reply
