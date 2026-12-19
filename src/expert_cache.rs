@@ -1175,7 +1175,7 @@ mod tests {
             table_dev: Buf::new(0, 4 * n, ()),
             host: None,
         })).collect();
-        let mut c = ExpertCache { pools: vec![pool], specs: vec![(128, layers * n)], margin: 0, full: (layers * n * 128, layers * n), layers: ls, n_expert: n, evict: None, counts: vec![0.0; layers * n],
+        let mut c = ExpertCache { up: None, inflight: Default::default(), next_up: 0, pools: vec![pool], specs: vec![(128, layers * n)], margin: 0, full: (layers * n * 128, layers * n), layers: ls, n_expert: n, evict: None, counts: vec![0.0; layers * n],
             long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, swaps: 0, mapped: false, arena: false };
         for il in 0..layers {
             for e in 0..resident {
@@ -1209,6 +1209,7 @@ mod tests {
             host: Some(*h),
         })).collect();
         let mut c = ExpertCache {
+            up: None, inflight: Default::default(), next_up: 0,
             pools: vec![], specs: vec![], margin: 0, full: (0, 0), layers, n_expert: 4, counts: vec![0.0; 8], long: vec![0.0; 8],
             prompt: vec![0.0; 8], steady: 1.0, profile: None, recorded: false, swaps: 0, mapped: true, evict: None, arena: false,
         };
