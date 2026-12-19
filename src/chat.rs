@@ -260,6 +260,120 @@ pub enum Template {
     // ponytail: tool results print in message order; the template re-sorts them by tool_call_id (Msg keeps no ids).
     // Clients send results in call order, so add ids to Msg only if one does not.
     Qwen4 { effort: Option<&'static str> },
+    /// Mistral tokenizer v15 (NemoChonk): `<s>[SYSTEM_PROMPT]..[/SYSTEM_PROMPT][AVAILABLE_TOOLS]..[/AVAILABLE_TOOLS]`,
+    /// `[MODEL_SETTINGS]{"reasoning_effort": ".."}[/MODEL_SETTINGS]`, then `[INST]..[/INST]reply</s>` turns. There is
+    /// no generation prompt: the model writes `[THINK]..[/THINK]` itself after `[/INST]`, and calls as
+    /// `[TOOL_CALLS]name[ARGS]{json}`. `effort` is low, high or max (`with_effort`); without one, think on renders
+    /// high (the official default; the GGUF's own template would say low) and think off low, as the model has no off.
+    Mistral { effort: Option<&'static str> },
+}
+
+/// The think block of a Mistral reply (control tokens 34 and 35).
+pub const MISTRAL_THINK: (&str, &str) = ("[THINK]", "[/THINK]");
+/// Starts each Mistral tool call (control token 9), and also ends the thinking when the model calls from inside it.
+pub const MISTRAL_CALLS: &str = "[TOOL_CALLS]";
+
+/// The think tags of the model whose vocabulary `tok` is: Mistral's `[THINK]`/`[/THINK]` control tokens when it has
+/// them and no `</think>`, else `<think>`/`</think>`.
+pub fn think_tags(tok: &crate::tokenizer::Tokenizer) -> (&'static str, &'static str) {
+    let special = |t: &str| tok.token_id(t).is_some_and(|id| tok.is_special(id));
+    if special(MISTRAL_THINK.1) && tok.token_id("</think>").is_none() { MISTRAL_THINK } else { ("<think>", "</think>") }
+}
+
+/// Forced close-think string for `--thinking-budget`: bare `</think>` for templates without surrounding newlines
+/// (Qwen4), or `</think>\n\n` / `\n</think>\n\n` for newline-delimited templates (Qwen3.6 / Xml).
+pub fn think_close_str(close_nl: bool, tail: &str) -> &'static str {
+    if !close_nl { "</think>" } else if tail.ends_with('\n') { "</think>\n\n" } else { "\n</think>\n\n" }
+}
+
+/// What a thinking budget forces to end the thinking that `close` ends. `</think>`: [`think_close_str`] or
+/// [`think_wrap_up`], by `close_nl` (the template's `think_close_newlines`; false for Qwen4) and `tail`, the text so
+/// far. A close control token (`[/THINK]`): the token alone, or [`THINK_WRAP_UP_SENTENCE`] and the token; nothing
+/// after it, as the answer follows the tag directly.
+pub fn think_close_text(kind: ThinkClose, close: &str, tail: &str, close_nl: bool) -> String {
+    match (kind, close) {
+        (ThinkClose::WrapUp, "</think>") => think_wrap_up(close_nl).into(),
+        (ThinkClose::Close, "</think>") => think_close_str(close_nl, tail).into(),
+        (ThinkClose::WrapUp, c) => format!("{THINK_WRAP_UP_SENTENCE}{c}"),
+        (ThinkClose::Close, c) => c.into(),
+    }
+}
+
+/// Mistral's prompt (tokenizer v15, the layout of the official NemoChonk template): BOS, the first system message,
+/// the tools, the settings with the effort, then the turns. Reasoning goes back in as `[THINK]..[/THINK]` before an
+/// assistant reply (as llama.cpp's NemoChonk template does with `reasoning_content`) for the replies after the last
+/// user message, or all of them with `preserve`. A later system message is printed in place (v15 refuses one).
+// ponytail: images stay `IMAGE_MARK` (no `[IMG]` placement): NemoChonk vision is not served yet.
+fn render_mistral(msgs: &[Msg], tools: &[Json], effort: Option<&str>, think: bool, preserve: bool) -> String {
+    let effort = effort.unwrap_or(if think { "high" } else { "low" });
+    let mut s = String::from("<s>");
+    let sys = msgs.first().filter(|m| m.role == "system");
+    if let Some(m) = sys { s += &format!("[SYSTEM_PROMPT]{}[/SYSTEM_PROMPT]", m.content); }
+    if !tools.is_empty() { s += &format!("[AVAILABLE_TOOLS]{}[/AVAILABLE_TOOLS]", Json::Arr(tools.to_vec()).dump()); }
+    s += &format!("[MODEL_SETTINGS]{{\"reasoning_effort\": \"{effort}\"}}[/MODEL_SETTINGS]");
+    let last_user = if preserve { None } else { msgs.iter().rposition(|m| m.role == "user") };
+    for (i, m) in msgs.iter().enumerate().skip(sys.is_some() as usize) {
+        match m.role.as_str() {
+            "system" => s += &format!("[SYSTEM_PROMPT]{}[/SYSTEM_PROMPT]", m.content),
+            "user" => s += &format!("[INST]{}[/INST]", m.content),
+            "assistant" => {
+                let (r, c) = split_mistral_think(m);
+                if !r.is_empty() && !last_user.is_some_and(|u| i < u) { s += &format!("{}{r}{}", MISTRAL_THINK.0, MISTRAL_THINK.1); }
+                s += c;
+                for call in &m.calls { s += &format!("{MISTRAL_CALLS}{}[ARGS]{}", call.name, call.args.dump()); }
+                s += "</s>";
+            }
+            "tool" => s += &format!("[TOOL_RESULTS]{}[/TOOL_RESULTS]", m.content),
+            _ => {}
+        }
+    }
+    s
+}
+
+/// Reasoning and answer of a Mistral assistant turn: `reasoning_content` when given, else a leading
+/// `[THINK]..[/THINK]` in the content.
+fn split_mistral_think(m: &Msg) -> (&str, &str) {
+    if let Some(r) = &m.reasoning { return (r, &m.content); }
+    let (open, close) = MISTRAL_THINK;
+    match m.content.trim_start().strip_prefix(open).and_then(|t| t.split_once(close)) {
+        Some((r, c)) => (r, c),
+        None => ("", &m.content),
+    }
+}
+
+/// Mistral tool calls: `[TOOL_CALLS]name[ARGS]{json}` one after another (`[TOOL_CALLS]name[CALL_ID]id[ARGS]{json}`
+/// and the older `[TOOL_CALLS][{"name": .., "arguments": ..}]` list are read too). The calls start at the first
+/// `[TOOL_CALLS]` after `[/THINK]` (the thinking may also end at the call itself). `allow_trailing`: a call cut off
+/// or text after the finished calls is dropped instead of making the reply plain text.
+fn mistral_calls(text: &str, allow_trailing: bool) -> Option<(String, Vec<(String, String)>)> {
+    let from = text.find(MISTRAL_THINK.1).map_or(0, |p| p + MISTRAL_THINK.1.len());
+    let start = from + text[from..].find(MISTRAL_CALLS)?;
+    let one = |r: &str| -> Option<(Vec<(String, String)>, usize)> {
+        if r.trim_start().starts_with('[') {
+            let mut de = serde_json::Deserializer::from_str(r).into_iter::<Json>();
+            let Some(Ok(Json::Arr(a))) = de.next() else { return None };
+            let calls = a.iter().map(json_call_value).collect::<Option<Vec<_>>>()?;
+            return (!calls.is_empty()).then_some((calls, de.byte_offset()));
+        }
+        let (head, args) = r.split_once("[ARGS]")?;
+        let name = head.split_once("[CALL_ID]").map_or(head, |x| x.0).trim();
+        if name.is_empty() || name.contains(|c: char| c.is_whitespace() || c == '[' || c == '{') { return None; }
+        let mut de = serde_json::Deserializer::from_str(args).into_iter::<Json>();
+        let v = match de.next() { Some(Ok(v @ Json::Obj(_))) => v, _ => return None };
+        Some((vec![(name.to_string(), v.dump())], r.len() - args.len() + de.byte_offset()))
+    };
+    let mut rest = &text[start..];
+    let mut calls = Vec::new();
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() { break; }
+        match rest.strip_prefix(MISTRAL_CALLS).and_then(|r| one(r).map(|(c, n)| (c, &r[n..]))) {
+            Some((c, after)) => { calls.extend(c); rest = after; }
+            None if allow_trailing => break,
+            None => return None,
+        }
+    }
+    (!calls.is_empty()).then(|| (text[..start].trim_end().to_string(), calls))
 }
 
 const XML_RULES: &str = "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>";
@@ -703,6 +817,7 @@ impl Template {
     /// The family of a GGUF's `tokenizer.chat_template`. Files without one get Qwen3.6's format.
     pub fn detect(src: Option<&str>) -> Template {
         match src {
+            Some(s) if s.contains("[MODEL_SETTINGS]") && s.contains("[INST]") => Template::Mistral { effort: None },
             // Qwen4 GGUFs in the wild contain equivalent templates with different
             // Jinja variable names (`reasoning` or `think_completion`). Match the
             // stable protocol markers rather than one source-template expression.
@@ -714,6 +829,10 @@ impl Template {
             _ => Template::Xml,
         }
     }
+
+    /// Whether forced `--thinking-budget` close uses newlines (`\n</think>\n\n`, e.g. Qwen3.6) vs bare `</think>`
+    /// (Qwen4 renders `<think>{r.trim()}</think>{c.trim()}` with no newlines around `</think>`).
+    pub fn think_close_newlines(&self) -> bool { !matches!(self, Template::Qwen4 { .. }) }
 
     /// The prompt for `msgs` and `tools` (from `tool_def`). `generate` adds the assistant header the reply follows;
     /// `think` false closes the think block at once where the template has one. `preserve` prints the think block of
@@ -729,6 +848,7 @@ impl Template {
             Template::Flint => s += &render_flint(msgs, tools, generate),
             Template::Ds => s += &render_ds(msgs, tools, think, preserve, generate),
             Template::Qwen4 { effort } => s += &render_qwen4(msgs, tools, effort, think, preserve, generate),
+            Template::Mistral { effort } => s += &render_mistral(msgs, tools, effort, think, preserve),
             Template::Xml => {
                 // Every leading system message goes into the one system block (SillyTavern sends a card as many).
                 let n_sys = msgs.iter().take_while(|m| m.role == "system").count();
@@ -823,6 +943,17 @@ impl Template {
     /// thinking is off when either the level or `enable_thinking` (or a grammar) says so. Other templates are
     /// returned as they are.
     pub fn with_effort(self, effort: Option<&str>, think: Option<bool>) -> (Template, Option<bool>) {
+        // Mistral: low, high, max, with the OpenAI names as the nearest; no off, so "none" and thinking off are low.
+        if let Template::Mistral { .. } = self {
+            let e = match effort.unwrap_or("") {
+                "max" | "xhigh" => Some("max"),
+                "high" | "medium" => Some("high"),
+                "low" | "minimal" | "none" | "off" => Some("low"),
+                _ => None,
+            };
+            let e = if think == Some(false) { Some("low") } else { e };
+            return (Template::Mistral { effort: e }, think);
+        }
         let Template::Qwen4 { .. } = self else { return (self, think) };
         let e = match effort.unwrap_or("") {
             "xhigh" | "max" => "xhigh",
@@ -841,13 +972,18 @@ impl Template {
     pub fn render_open(&self, msgs: &[Msg], tools: &[Json], think: bool, preserve: bool) -> Option<String> {
         msgs.last().filter(|m| m.role == "assistant" && m.calls.is_empty())?;
         let s = self.render(msgs, tools, think, preserve, false);
-        let end = match self { Template::Ds => "<｜end▁of▁sentence｜>", Template::Flint => "", _ => "<|im_end|>\n" };
+        let end = match self { Template::Ds => "<｜end▁of▁sentence｜>", Template::Flint => "", Template::Mistral { .. } => "</s>", _ => "<|im_end|>\n" };
         Some(s.strip_suffix(end).unwrap_or(&s).to_string())
     }
 
     /// `render` through the Jinja template `j` when there is one (Qwen4's effort level goes in as `reasoning_effort`).
     pub fn prompt(&self, j: Option<&Jinja>, msgs: &[Msg], tools: &[Json], think: bool, preserve: bool, generate: bool) -> anyhow::Result<String> {
-        let effort = if let Template::Qwen4 { effort } = self { *effort } else { None };
+        let effort = match self {
+            Template::Qwen4 { effort } => *effort,
+            // Explicit for Jinja too: the GGUF's own NemoChonk template would fall back to low.
+            Template::Mistral { effort } => Some(effort.unwrap_or(if think { "high" } else { "low" })),
+            _ => None,
+        };
         match j {
             Some(j) => j.render(msgs, tools, think, preserve, effort, generate),
             None => Ok(self.render(msgs, tools, think, preserve, generate)),
@@ -869,7 +1005,9 @@ impl Template {
     }
 
     /// The text that starts a tool call in a reply.
-    pub fn call_tag(&self) -> &'static str { match self { Template::Ds => DS_CALLS, Template::MiniCpm5 => MINICPM5_CALL, _ => TAG } }
+    pub fn call_tag(&self) -> &'static str {
+        match self { Template::Ds => DS_CALLS, Template::MiniCpm5 => MINICPM5_CALL, Template::Mistral { .. } => MISTRAL_CALLS, _ => TAG }
+    }
 
     /// Tool calls in a reply: the visible text and the name and arguments (JSON text) of each call.
     /// None when the reply has no call or a call is malformed; the reply then goes out as plain text.
@@ -879,6 +1017,7 @@ impl Template {
         if let Template::MiniCpm5 = self { return minicpm5_calls(text, tools, false); }
         if let Template::Ds = self { return ds_calls(text); }
         if let Template::Flint = self { return flint_calls(text); }
+        if let Template::Mistral { .. } = self { return mistral_calls(text, false); }
         if matches!(self, Template::Json { .. }) { return parse_json_calls(text, false); }
         let start = text.find(TAG)?;
         let mut rest = &text[start..];
@@ -897,6 +1036,7 @@ impl Template {
     pub fn finished_calls(&self, text: &str, tools: &[Json]) -> Option<(String, Vec<(String, String)>)> {
         if let Template::MiniCpm5 = self { return minicpm5_calls(text, tools, true); }
         if matches!(self, Template::Ds | Template::Flint) { return None; }
+        if let Template::Mistral { .. } = self { return mistral_calls(text, true); }
         if matches!(self, Template::Json { .. }) { return parse_json_calls(text, true); }
         let end = text.rfind("</tool_call>")? + "</tool_call>".len();
         self.parse_calls(&text[..end], tools)
@@ -907,7 +1047,7 @@ impl Template {
     /// when its `</parameter>` arrives. Other templates give finished calls only (DeepSeek and Flint none).
     // ponytail: rescans the whole reply each token (quadratic); fine for the size of a reply.
     pub fn partial_calls(&self, text: &str, tools: &[Json]) -> Vec<(String, String)> {
-        if let Template::MiniCpm5 = self { return self.finished_calls(text, tools).map_or_else(Vec::new, |(_, calls)| calls); }
+        if matches!(self, Template::MiniCpm5 | Template::Mistral { .. }) { return self.finished_calls(text, tools).map_or_else(Vec::new, |(_, calls)| calls); }
         let mut out = Vec::new();
         if matches!(self, Template::Ds | Template::Flint) { return out; }
         if matches!(self, Template::Json { .. }) { return parse_json_calls(text, true).map_or(out, |(_, c)| c); }
@@ -1174,6 +1314,48 @@ fn parse_json_calls(text: &str, allow_trailing: bool) -> Option<(String, Vec<(St
     })
 }
 
+/// Opening tag of an XML tool parameter: standard `<parameter=key>` (`bare = false`), or tolerant `<key>`
+/// (`bare = true`) when `key` is a declared property in the tool's schema.
+fn xml_param_open<'a>(r: &'a str, props: &Json) -> Option<(&'a str, &'a str, bool)> {
+    if let Some(rest) = r.strip_prefix("<parameter=") {
+        let (k, after) = rest.split_once('>')?;
+        let k = k.trim();
+        return (!k.is_empty()).then_some((k, after, false));
+    }
+    if let Some(rest) = r.strip_prefix('<')
+        && !rest.starts_with('/')
+        && let Some((raw, after)) = rest.split_once('>')
+    {
+        let tag = raw.trim();
+        if !tag.is_empty()
+            && !tag.contains(|c: char| c.is_whitespace() || c == '<' || c == '=')
+            && !matches!(props.get(tag), Json::Null)
+        {
+            return Some((tag, after, true));
+        }
+    }
+    None
+}
+
+/// Closing tag of an XML tool parameter: `<parameter=key>` closes only on `</parameter>`, while a bare `<key>` closes
+/// on `</key>` or `</parameter>`, whichever comes first.
+fn xml_param_close<'a>(x: &'a str, key: &str, bare: bool) -> Option<(&'a str, &'a str)> {
+    let std_pos = x.find("</parameter>").map(|p| (p, "</parameter>".len()));
+    if !bare {
+        let (p, len) = std_pos?;
+        return Some((&x[..p], &x[p + len..]));
+    }
+    let alt = format!("</{key}>");
+    let alt_pos = x.find(&alt).map(|p| (p, alt.len()));
+    let (p, len) = match (std_pos, alt_pos) {
+        (Some(a), Some(b)) => if a.0 <= b.0 { a } else { b },
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return None,
+    };
+    Some((&x[..p], &x[p + len..]))
+}
+
 /// `<function=name>` with `<parameter=key>\nvalue\n</parameter>` items. A value is a string when the tool's schema
 /// says so, else JSON if it parses as JSON, else a string.
 fn xml_call(inner: &str, tools: &[Json]) -> Option<(String, String)> {
@@ -1187,8 +1369,8 @@ fn xml_call(inner: &str, tools: &[Json]) -> Option<(String, String)> {
             if !x.trim().is_empty() { return None; }
             break;
         }
-        let (k, x) = r.strip_prefix("<parameter=")?.split_once('>')?;
-        let (v, x) = x.split_once("</parameter>")?;
+        let (k, x, bare) = xml_param_open(r, props)?;
+        let (v, x) = xml_param_close(x, k, bare)?;
         r = x;
         args.push((k.to_string(), xml_value(v, props.get(k))));
     }
@@ -1209,9 +1391,11 @@ fn xml_partial(r: &str, tools: &[Json]) -> Option<(String, String)> {
     let props = tools.iter().map(|t| t.get("function")).find(|f| f.get("name").as_str() == Some(name))?.get("parameters").get("properties");
     let key = |k: &str| serde_json::to_string(k).unwrap();
     let mut s = String::from("{");
-    while let Some((k, x)) = r.trim_start().strip_prefix("<parameter=").and_then(|x| x.split_once('>')) {
+    let mut saw_param = false;
+    while let Some((k, x, bare)) = xml_param_open(r.trim_start(), props) {
+        saw_param = true;
         let sep = if s.len() > 1 { ", " } else { "" };
-        if let Some((v, x)) = x.split_once("</parameter>") {
+        if let Some((v, x)) = xml_param_close(x, k, bare) {
             s += &format!("{sep}{}: {}", key(k), xml_value(v, props.get(k)).dump());
             r = x;
             continue;
@@ -1219,8 +1403,14 @@ fn xml_partial(r: &str, tools: &[Json]) -> Option<(String, String)> {
         if props.get(k).get("type").as_str() == Some("string") {
             // Hold back a tail that could still be the closing tag, with or without its preceding newline.
             let v = x.strip_prefix('\n').unwrap_or(x);
+            let alt_n = bare.then(|| format!("\n</{k}>"));
+            let alt = bare.then(|| format!("</{k}>"));
             let mut hold = 0;
-            for end in ["\n</parameter>", "</parameter>"] {
+            for end in ["\n</parameter>", "</parameter>"]
+                .into_iter()
+                .chain(alt_n.as_deref())
+                .chain(alt.as_deref())
+            {
                 if let Some(n) = (1..=end.len().min(v.len())).rev().find(|&n| v.ends_with(&end[..n])) {
                     hold = hold.max(n);
                 }
@@ -1229,6 +1419,11 @@ fn xml_partial(r: &str, tools: &[Json]) -> Option<(String, String)> {
             s += &format!("{sep}{}: {}", key(k), &q[..q.len() - 1]);
         }
         break;
+    }
+    // Hold back the opening `{` until a valid parameter or `</function>` is seen so a malformed call
+    // never leaks a dangling `Raw JSON: {` tool-call delta to the client.
+    if !saw_param && !r.trim_start().starts_with("</function>") {
+        return None;
     }
     Some((name.to_string(), s))
 }
@@ -1293,6 +1488,12 @@ pub enum ThinkClose {
 
 /// The text [`ThinkClose::WrapUp`] injects, byte for byte the sentence other servers' thinking budgets insert.
 pub const THINK_WRAP_UP: &str = "\n\nI have thought about this long enough; time to give my answer.\n</think>\n\n";
+/// [`THINK_WRAP_UP`] for a template that renders `</think>` with no newlines around it (Qwen4: `<think>{r}</think>`,
+/// `r` trimmed), so the next turn's history repeats the reply's tokens.
+pub const THINK_WRAP_UP_BARE: &str = "\n\nI have thought about this long enough; time to give my answer.</think>";
+/// The wrap-up `--thinking-close wrap-up` injects: [`THINK_WRAP_UP`], or [`THINK_WRAP_UP_BARE`] when the template
+/// closes the thinking without newlines (`close_nl` false).
+pub fn think_wrap_up(close_nl: bool) -> &'static str { if close_nl { THINK_WRAP_UP } else { THINK_WRAP_UP_BARE } }
 /// The sentence of [`THINK_WRAP_UP`] (what stays in the reasoning), for a model whose thinking ends some other way (Inkling 2).
 pub const THINK_WRAP_UP_SENTENCE: &str = "\n\nI have thought about this long enough; time to give my answer.";
 
@@ -1325,9 +1526,11 @@ pub fn answer_room_budget(budget: usize, n: usize) -> usize {
 }
 
 /// Whether `text` ends with the start of `</think>` (`</`, `</thi`; not the whole tag), which the next token may complete.
-pub fn ends_in_partial_think_close(text: &str) -> bool {
-    const TAG: &str = "</think>";
-    (1..TAG.len()).any(|k| text.ends_with(&TAG[..k]))
+pub fn ends_in_partial_think_close(text: &str) -> bool { ends_in_partial(text, "</think>") }
+
+/// Whether `text` ends with the start of `tag` (not the whole tag).
+pub fn ends_in_partial(text: &str, tag: &str) -> bool {
+    tag.char_indices().skip(1).any(|(k, _)| text.ends_with(&tag[..k]))
 }
 
 #[cfg(test)]
@@ -1404,20 +1607,29 @@ mod think_close_tests {
 
 /// Splits a reply that starts inside an open think block into reasoning and answer at `</think>`,
 /// holding back a tail that could still become the tag.
-pub struct Think { open: bool, lead: bool, start: bool, rlead: bool, buf: String }
+pub struct Think { open: bool, lead: bool, start: bool, rlead: bool, buf: String, tags: (&'static str, &'static str), end: &'static str }
 
 impl Think {
-    const TAG: &'static str = "</think>";
-    pub fn new(open: bool) -> Think { Think { open, lead: false, start: !open, rlead: false, buf: String::new() } }
+    pub fn new(open: bool) -> Think {
+        Think { open, lead: false, start: !open, rlead: false, buf: String::new(), tags: ("<think>", "</think>"), end: "" }
+    }
+    /// The think tags `(open, close)` of the model (`think_tags`) instead of `<think>`/`</think>`. With Mistral's,
+    /// `[TOOL_CALLS]` also ends the reasoning; it stays at the start of the answer, where the call parser reads it.
+    pub fn tagged(mut self, tags: (&'static str, &'static str)) -> Think {
+        self.tags = tags;
+        if tags == MISTRAL_THINK { self.end = MISTRAL_CALLS; }
+        self
+    }
     /// (reasoning, answer) that are safe to send after adding `piece`.
     pub fn feed(&mut self, piece: &str) -> (String, String) {
         self.buf += piece;
-        // A template that does not open the block (Qwen3-0.6B) leaves the model to write `<think>` itself.
+        let (open_tag, close_tag) = self.tags;
+        // A template that does not open the block (Qwen3-0.6B, Mistral) leaves the model to write `<think>` itself.
         if self.start {
             let t = self.buf.trim_start();
-            if t.len() < 7 && "<think>".starts_with(t) { return (String::new(), String::new()); }
+            if t.len() < open_tag.len() && open_tag.starts_with(t) { return (String::new(), String::new()); }
             self.start = false;
-            if let Some(r) = t.strip_prefix("<think>") { (self.buf, self.open, self.rlead) = (r.to_string(), true, true); }
+            if let Some(r) = t.strip_prefix(open_tag) { (self.buf, self.open, self.rlead) = (r.to_string(), true, true); }
         }
         // The newlines after a model-written `<think>`, which may come in later pieces.
         if self.rlead {
@@ -1426,16 +1638,27 @@ impl Think {
             (self.buf, self.rlead) = (t.to_string(), false);
         }
         if !self.open { let b = std::mem::take(&mut self.buf); return (String::new(), self.answer(b)); }
-        if let Some(p) = self.buf.find(Self::TAG) {
+        let close = self.buf.find(close_tag);
+        let end = (!self.end.is_empty()).then(|| self.buf.find(self.end)).flatten().filter(|&e| close.is_none_or(|c| e < c));
+        if let Some(p) = end {
+            // A call from inside the thinking: the tag is the answer's.
+            self.open = false;
+            let r = self.buf[..p].trim_end_matches('\n').to_string();
+            let rest = self.buf[p..].to_string();
+            self.buf.clear();
+            return (r, rest);
+        }
+        if let Some(p) = close {
             self.open = false;
             self.lead = true;
             let r = self.buf[..p].trim_end_matches('\n').to_string();
-            let rest = self.buf[p + Self::TAG.len()..].to_string();
+            let rest = self.buf[p + close_tag.len()..].to_string();
             self.buf.clear();
             let a = self.answer(rest);
             return (r, a);
         }
-        let keep = (1..Self::TAG.len()).rev().find(|&k| self.buf.ends_with(&Self::TAG[..k])).unwrap_or(0);
+        let partial = |tag: &str| tag.char_indices().skip(1).map(|(k, _)| k).filter(|&k| self.buf.ends_with(&tag[..k])).max().unwrap_or(0);
+        let keep = partial(close_tag).max(if self.end.is_empty() { 0 } else { partial(self.end) });
         let cut = self.buf.len() - keep;
         let r = self.buf[..cut].to_string();
         self.buf.drain(..cut);
@@ -1494,6 +1717,61 @@ mod think_tests {
         assert!(grew);
         assert_eq!(Template::Xml.partial_calls(text, &tools), done);
         assert!(Template::Xml.partial_calls("<tool_call>\n<function=other>\n<parameter=a>\nx", &tools).is_empty());
+    }
+
+    #[test]
+    fn xml_call_recovers_bare_schema_param_tag_and_avoids_dangling_brace() {
+        let tools: Vec<Json> = serde_json::from_str(r#"[
+            {"type":"function","function":{"name":"todo","parameters":{"properties":
+                {"op":{"type":"string"},"intent":{"type":"string"},"list":{"type":"array"}}}}},
+            {"type":"function","function":{"name":"render","parameters":{"properties":
+                {"body":{"type":"string"},"title":{"type":"string"}}}}}
+        ]"#).unwrap();
+        let check_prefixes = |text: &str, want_fn: &str| -> Json {
+            let (_, done) = Template::Xml.parse_calls(text, &tools).unwrap();
+            assert_eq!(done.len(), 1);
+            assert_eq!(done[0].0, want_fn);
+            for (p, _) in text.char_indices() {
+                for (k, (f, a)) in Template::Xml.partial_calls(&text[..p], &tools).iter().enumerate() {
+                    assert_eq!(f, &done[k].0);
+                    assert!(done[k].1.starts_with(a.as_str()), "at byte {p}: {a:?} vs {:?}", done[k].1);
+                }
+            }
+            assert_eq!(Template::Xml.partial_calls(text, &tools), done);
+            serde_json::from_str(&done[0].1).unwrap()
+        };
+
+        // 1. Bare `<op>` closed by `</parameter>`, followed by a normal `<parameter=list>`.
+        let bare_param_close = "<tool_call>\n<function=todo>\n<op>\ninit\n</parameter>\n<parameter=list>\n[{\"phase\":\"Build\"}]\n</parameter>\n</function>\n</tool_call>";
+        let args = check_prefixes(bare_param_close, "todo");
+        assert_eq!(args.get("op").as_str(), Some("init"));
+        assert!(!matches!(args.get("list"), Json::Null));
+
+        // 2. Bare `<op>` closed by `</op>`, followed by a normal `<parameter=list>...</parameter>`:
+        //    must close on whichever comes first (`</op>`) so `list` is not swallowed into `op`.
+        let bare_self_close = "<tool_call>\n<function=todo>\n<op>\ninit\n</op>\n<parameter=list>\n[{\"phase\":\"Build\"}]\n</parameter>\n</function>\n</tool_call>";
+        let args = check_prefixes(bare_self_close, "todo");
+        assert_eq!(args.get("op").as_str(), Some("init"));
+        assert!(!matches!(args.get("list"), Json::Null));
+
+        // 3. Normal `<parameter=body>` containing HTML `</body>` must close ONLY on `</parameter>`.
+        let html_body = "<tool_call>\n<function=render>\n<parameter=body>\n<html><body>hi</body></html>\n</parameter>\n<parameter=title>\nDemo\n</parameter>\n</function>\n</tool_call>";
+        let args = check_prefixes(html_body, "render");
+        assert_eq!(args.get("body").as_str(), Some("<html><body>hi</body></html>"));
+        assert_eq!(args.get("title").as_str(), Some("Demo"));
+
+        // 4. Leading/trailing whitespace around parameter names normalizes cleanly.
+        let ws = "<tool_call>\n<function=todo>\n<parameter=\nop>\ninit\n</parameter>\n</function>\n</tool_call>";
+        let args = check_prefixes(ws, "todo");
+        assert_eq!(args.get("op").as_str(), Some("init"));
+
+        // 5. Unknown malformed tag must NOT leak a dangling `{` streaming tool_call delta.
+        assert!(Template::Xml.partial_calls("<tool_call>\n<function=todo>\n<bogus>\nfoo\n</parameter>", &tools).is_empty());
+
+        // 6. Zero-arg call still works cleanly once `</function>` arrives.
+        let zero = "<tool_call>\n<function=todo>\n</function>\n</tool_call>";
+        assert_eq!(Template::Xml.partial_calls("<tool_call>\n<function=todo>\n</function>", &tools), vec![("todo".into(), "{".into())]);
+        assert_eq!(Template::Xml.parse_calls(zero, &tools).unwrap().1, vec![("todo".into(), "{}".into())]);
     }
     /// Issue 247: an empty string parameter has no value newline before its closing tag.
     #[test]
@@ -1841,5 +2119,166 @@ mod qwen4_tests {
         assert!(on.trim_end().ends_with("<think>") && !off.trim_end().ends_with("<think>"));
         assert_eq!(run(true, &["hm ok", "</think>", "Hi!"]), ("hm ok".into(), "Hi!".into()));
         assert_eq!(run(false, &["Hi!", " there"]), ("".into(), "Hi! there".into()));
+    }
+}
+
+#[cfg(test)]
+mod mistral_tests {
+    use super::*;
+    const ON: &str = "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]";
+    const T: Template = Template::Mistral { effort: None };
+
+    fn weather() -> Json {
+        tool_def(&serde_json::from_str(r#"{"type": "function", "function": {"name": "get_weather", "description": "Weather of a city.",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}"#).unwrap()).unwrap()
+    }
+
+    fn call(name: &str, args: &str) -> Call { Call { name: name.into(), args: serde_json::from_str(args).unwrap() } }
+
+    #[test]
+    fn mistral_detects_every_nemochonk_template() {
+        for src in [include_str!("../tools/nemochonk_ref/gguf.jinja"), include_str!("../tools/nemochonk_ref/v15.jinja"),
+                    include_str!("../tools/nemochonk_ref/pr35028.jinja")] {
+            assert_eq!(Template::detect(Some(src)), T);
+        }
+    }
+
+    /// Effort is explicit: think on is high (the GGUF's own template would say low), off is low (there is no off), a
+    /// request's level wins, OpenAI names map to the nearest level.
+    #[test]
+    fn mistral_effort() {
+        let u = [Msg::new("user", "Hi")];
+        assert_eq!(T.render(&u, &[], true, false, true), format!("{ON}[INST]Hi[/INST]"));
+        assert_eq!(T.render(&u, &[], false, false, true), "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Hi[/INST]");
+        let eff = |e: Option<&str>, think: Option<bool>| match T.with_effort(e, think) { (Template::Mistral { effort }, t) => (effort, t), _ => unreachable!() };
+        assert_eq!(eff(None, None), (None, None));
+        assert_eq!(eff(Some("max"), None), (Some("max"), None));
+        assert_eq!(eff(Some("xhigh"), None), (Some("max"), None));
+        assert_eq!(eff(Some("medium"), Some(true)), (Some("high"), Some(true)));
+        assert_eq!(eff(Some("minimal"), None), (Some("low"), None));
+        // `reasoning_effort: "off"` arrives as "none" with thinking off (serve::chat_request).
+        assert_eq!(eff(Some("none"), Some(false)), (Some("low"), Some(false)));
+        assert_eq!(eff(Some("high"), Some(false)), (Some("low"), Some(false)));
+        assert_eq!(eff(None, Some(false)), (Some("low"), Some(false)));
+        assert_eq!(eff(Some("bogus"), None), (None, None));
+        let (t, think) = T.with_effort(Some("max"), None);
+        assert_eq!(t.render(&u, &[], think.unwrap_or(true), false, true), "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"max\"}[/MODEL_SETTINGS][INST]Hi[/INST]");
+    }
+
+    /// System prompt, turns, reasoning kept only after the last user message (all of it with `preserve`), one BOS.
+    #[test]
+    fn mistral_chat_history() {
+        let mut a = Msg::new("assistant", "Hello.");
+        a.reasoning = Some("greet".into());
+        let m = [Msg::new("system", "Be brief."), Msg::new("user", "Hi"), a.clone(), Msg::new("user", "Bye")];
+        let sys = "<s>[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]";
+        assert_eq!(T.render(&m, &[], true, false, true), format!("{sys}[INST]Hi[/INST]Hello.</s>[INST]Bye[/INST]"));
+        assert_eq!(T.render(&m, &[], true, true, true), format!("{sys}[INST]Hi[/INST][THINK]greet[/THINK]Hello.</s>[INST]Bye[/INST]"));
+        // Inline thinking in the content is read like reasoning_content.
+        let m = [Msg::new("user", "Hi"), Msg::new("assistant", "[THINK]greet[/THINK]Hello.")];
+        assert_eq!(T.render(&m, &[], true, false, false), format!("{ON}[INST]Hi[/INST][THINK]greet[/THINK]Hello.</s>"));
+        // A prefill ends inside the reply.
+        let m = [Msg::new("user", "Hi"), Msg::new("assistant", "Sure,")];
+        assert_eq!(T.render_open(&m, &[], true, false).unwrap(), format!("{ON}[INST]Hi[/INST]Sure,"));
+        assert_eq!(T.render(&m, &[], true, false, true).matches("<s>").count(), 1);
+    }
+
+    #[test]
+    fn mistral_tools() {
+        let mut a = Msg::new("assistant", "");
+        a.reasoning = Some("need weather".into());
+        a.calls = vec![call("get_weather", r#"{"city": "Paris"}"#), call("get_weather", r#"{"city": "東京"}"#)];
+        let m = [Msg::new("user", "Weather?"), a, Msg::new("tool", "Sunny"), Msg::new("tool", "Rain")];
+        let got = T.render(&m, &[weather()], true, false, true);
+        assert_eq!(got, format!("<s>[AVAILABLE_TOOLS][{}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{{\"reasoning_effort\": \"high\"}}[/MODEL_SETTINGS]\
+            [INST]Weather?[/INST][THINK]need weather[/THINK][TOOL_CALLS]get_weather[ARGS]{{\"city\": \"Paris\"}}\
+            [TOOL_CALLS]get_weather[ARGS]{{\"city\": \"東京\"}}</s>[TOOL_RESULTS]Sunny[/TOOL_RESULTS][TOOL_RESULTS]Rain[/TOOL_RESULTS]", weather().dump()));
+    }
+
+    /// The built-in render is what llama.cpp's NemoChonk templates (v15 from #35025, and #35028) give through the
+    /// engine's Jinja, for chats without reasoning (v15 takes reasoning only as content blocks).
+    #[test]
+    fn mistral_render_matches_reference_templates() {
+        let mut calls = Msg::new("assistant", "");
+        calls.calls = vec![call("get_weather", r#"{"city": "Paris", "days": 2}"#)];
+        let chats: Vec<(Vec<Msg>, Vec<Json>)> = vec![
+            (vec![Msg::new("user", "Hi")], vec![]),
+            (vec![Msg::new("system", "Be brief."), Msg::new("user", "Hi"), Msg::new("assistant", "Hello."), Msg::new("user", "日本語で")], vec![]),
+            (vec![Msg::new("system", "S"), Msg::new("user", "Weather?"), calls, Msg::new("tool", "Sunny"), Msg::new("assistant", "It is sunny."),
+                  Msg::new("user", "Thanks")], vec![weather()]),
+        ];
+        for (name, src) in [("v15", include_str!("../tools/nemochonk_ref/v15.jinja")), ("pr35028", include_str!("../tools/nemochonk_ref/pr35028.jinja"))] {
+            let j = Jinja::new(name, src.into(), "<s>", "</s>", true).unwrap();
+            for (msgs, tools) in &chats {
+                for (think, effort) in [(true, None), (false, None), (true, Some("max"))] {
+                    let (t, _) = T.with_effort(effort, None);
+                    assert_eq!(t.prompt(Some(&j), msgs, tools, think, false, true).unwrap(), t.render(msgs, tools, think, false, true), "{name} {msgs:?}");
+                }
+            }
+        }
+        // The GGUF's own template, with the effort passed in, for a plain chat (it knows no tools).
+        let j = Jinja::new("gguf", include_str!("../tools/nemochonk_ref/gguf.jinja").into(), "<s>", "</s>", true).unwrap();
+        let (msgs, _) = &chats[1];
+        assert_eq!(T.prompt(Some(&j), msgs, &[], true, false, true).unwrap(), T.render(msgs, &[], true, false, true));
+        assert_eq!(T.prompt(Some(&j), msgs, &[], false, false, true).unwrap(), T.render(msgs, &[], false, false, true));
+    }
+
+    #[test]
+    fn mistral_calls_parse() {
+        let tools = [weather()];
+        let r = "[THINK]plan[/THINK]Checking.[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}[TOOL_CALLS]get_weather[ARGS]{\"city\":\"Rome\"}";
+        let want = Some(("[THINK]plan[/THINK]Checking.".to_string(),
+            vec![("get_weather".to_string(), "{\"city\": \"Paris\"}".to_string()), ("get_weather".to_string(), "{\"city\": \"Rome\"}".to_string())]));
+        assert_eq!(T.parse_calls(r, &tools), want);
+        // A call made from inside the thinking, a call id, the old list form.
+        assert_eq!(T.parse_calls("[THINK]plan[TOOL_CALLS]get_weather[ARGS]{}", &tools),
+            Some(("[THINK]plan".into(), vec![("get_weather".into(), "{}".into())])));
+        assert_eq!(T.parse_calls("[TOOL_CALLS]get_weather[CALL_ID]abc123[ARGS]{\"city\": \"Oslo\"}", &tools),
+            Some(("".into(), vec![("get_weather".into(), "{\"city\": \"Oslo\"}".into())])));
+        assert_eq!(T.parse_calls("[TOOL_CALLS][{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Oslo\"}}]", &tools),
+            Some(("".into(), vec![("get_weather".into(), "{\"city\": \"Oslo\"}".into())])));
+        // A `[TOOL_CALLS]` before `[/THINK]` is not taken when the thinking closes later.
+        assert_eq!(T.parse_calls("[THINK]say [TOOL_CALLS] x[/THINK]no call", &tools), None);
+        // Malformed or cut off: plain text; the finished calls survive a cut.
+        let cut = "[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}[TOOL_CALLS]get_weather[ARGS]{\"ci";
+        assert_eq!(T.parse_calls(cut, &tools), None);
+        assert_eq!(T.finished_calls(cut, &tools), Some(("".into(), vec![("get_weather".into(), "{\"city\": \"Paris\"}".into())])));
+        assert_eq!(T.partial_calls(cut, &tools), vec![("get_weather".to_string(), "{\"city\": \"Paris\"}".to_string())]);
+        assert_eq!(T.parse_calls("[TOOL_CALLS]bad name[ARGS]{}", &tools), None);
+        assert_eq!(T.parse_calls("no calls", &tools), None);
+        assert_eq!(T.call_tag(), "[TOOL_CALLS]");
+    }
+
+    /// Reasoning and answer of a streamed reply: the model writes `[THINK]` itself (the prompt ends at `[/INST]`).
+    #[test]
+    fn mistral_think_split() {
+        let run = |pieces: &[&str]| {
+            let mut t = Think::new(false).tagged(MISTRAL_THINK);
+            let (mut r, mut a) = (String::new(), String::new());
+            for p in pieces { let (x, y) = t.feed(p); r += &x; a += &y; }
+            let (x, y) = t.finish();
+            (r + &x, a + &y)
+        };
+        assert_eq!(run(&["[THINK]", "Let me", " think.", "[/THINK]", "42"]), ("Let me think.".into(), "42".into()));
+        assert_eq!(run(&["[TH", "INK]a[/TH", "INK]b"]), ("a".into(), "b".into()));
+        assert_eq!(run(&["Just ", "an answer"]), ("".into(), "Just an answer".into()));
+        assert_eq!(run(&["[THINK]", "cut off"]), ("cut off".into(), "".into()));
+        assert_eq!(run(&["[THINK]plan", "[TOOL_CALLS]f[ARGS]{}"]), ("plan".into(), "[TOOL_CALLS]f[ARGS]{}".into()));
+        // `<think>` means nothing to a Mistral reply.
+        assert_eq!(run(&["<think>x</think>y"]), ("".into(), "<think>x</think>y".into()));
+    }
+
+    #[test]
+    fn mistral_budget_close() {
+        assert_eq!(think_close_text(ThinkClose::Close, "[/THINK]", "abc", true), "[/THINK]");
+        assert_eq!(think_close_text(ThinkClose::WrapUp, "[/THINK]", "abc", true), format!("{THINK_WRAP_UP_SENTENCE}[/THINK]"));
+        assert_eq!(think_close_text(ThinkClose::WrapUp, "</think>", "abc", true), THINK_WRAP_UP);
+        assert_eq!(think_close_text(ThinkClose::Close, "</think>", "abc\n", true), "</think>\n\n");
+        assert_eq!(think_close_text(ThinkClose::Close, "</think>", "abc", true), "\n</think>\n\n");
+        // Qwen4 renders `</think>` without newlines around it.
+        assert_eq!(think_close_text(ThinkClose::Close, "</think>", "abc", false), "</think>");
+        assert_eq!(think_close_text(ThinkClose::WrapUp, "</think>", "abc", false), THINK_WRAP_UP_BARE);
+        assert!(ends_in_partial("x [/TH", "[/THINK]") && !ends_in_partial("x [/THINK]", "[/THINK]"));
+        assert!(ends_in_partial_think_close("a </thi"));
     }
 }

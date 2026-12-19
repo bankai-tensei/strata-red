@@ -4651,11 +4651,184 @@ fn group_rows(mats: &[(Tensor, &[usize])], xs: &[Vec<f32>], out: &mut [f32]) {
     });
 }
 
-/// Weighted sum of the given routed experts of layer `il` applied to `h` (no router, no shared expert).
+/// Width of the routed experts' input and output in layer `il`: n_embd, or the latent size of a latent MoE
+/// (NemoChonk: the experts read `ffn_latent_down x` and their sum goes through `ffn_latent_up`).
+pub fn expert_width(m: &Model, il: usize) -> usize {
+    m.w.layer(il, "ffn_down_exps.weight").map_or(m.cfg.n_embd, |d| d.rows / m.cfg.n_expert.max(1))
+}
+
+/// Whether layer `il`'s routed experts have no gate matrix: `down(act(up x))` with the clamped squared ReLU
+/// (`ModelConfig::relu2_clamp`), as NemoChonk's are.
+pub fn experts_ungated(m: &Model, il: usize) -> bool {
+    m.w.layer(il, "ffn_gate_exps.weight").is_err() && m.w.layer(il, "ffn_up_exps.weight").is_ok()
+}
+
+/// The unweighted outputs of non-gated experts, one per (input, expert) pair, in pair order: up rows for every pair
+/// in one parallel pass, the activation, then down rows in a second pass (as `expert_rows_two_pass`).
+fn ungated_rows(m: &Model, il: usize, xs: &[&[f32]], es: &[usize]) -> Vec<f32> {
+    if let Some(o) = ungated_rows_fast(m, il, xs, es) {
+        if *FAST_CHECK { fast_check(&o, &ungated_rows_two_pass(m, il, xs, es)); }
+        return o;
+    }
+    ungated_rows_two_pass(m, il, xs, es)
+}
+
+/// `STRATA_NC_CPU_CHECK=1` (testing): every `ungated_rows_fast` result is compared bit for bit with the two-pass one on
+/// the same inputs, and a count of calls and of results that differ is printed every 2000 calls.
+static FAST_CHECK: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("STRATA_NC_CPU_CHECK").is_ok_and(|v| v == "1"));
+fn fast_check(a: &[f32], b: &[f32]) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    static DIFF: AtomicU64 = AtomicU64::new(0);
+    if a.len() != b.len() || a.iter().zip(b).any(|(x, y)| x.to_bits() != y.to_bits()) { DIFF.fetch_add(1, Relaxed); }
+    let n = CALLS.fetch_add(1, Relaxed) + 1;
+    if n % 2000 == 0 { crate::say!("nc cpu check: {n} expert calls, {} differ from the two-pass path", DIFF.load(Relaxed)); }
+}
+
+fn ungated_rows_two_pass(m: &Model, il: usize, xs: &[&[f32]], es: &[usize]) -> Vec<f32> {
+    let c = &m.cfg;
+    let t0 = std::time::Instant::now();
+    let t = |s: &str| m.w.layer(il, s).unwrap_or_else(|e| panic!("{e:#}"));
+    let (up, down, n) = (t("ffn_up_exps.weight"), t("ffn_down_exps.weight"), c.n_expert);
+    let (ff, width, k) = (up.rows / n, down.rows / n, es.len());
+    let ups: Vec<Tensor> = es.iter().map(|&e| up.expert(e, n)).collect();
+    let mut a = vec![0f32; k * ff];
+    let t1 = std::time::Instant::now();
+    batch_rows(&ups, xs, &mut a);
+    let t2 = std::time::Instant::now();
+    for v in &mut a { *v = crate::model::relu2_clamped(*v, c.relu2_clamp); }
+    let acts: Vec<&[f32]> = a.chunks_exact(ff).collect();
+    let ds: Vec<Tensor> = es.iter().map(|&e| down.expert(e, n)).collect();
+    let mut o = vec![0f32; k * width];
+    let t3 = std::time::Instant::now();
+    batch_rows(&ds, &acts, &mut o);
+    let t4 = std::time::Instant::now();
+    for (j, (oj, &e)) in o.chunks_exact_mut(width).zip(es).enumerate() {
+        m.lora_delta(&format!("blk.{il}.ffn_down_exps.weight"), acts[j], oj, Some(e));
+    }
+    if *UNGATED_PROF {
+        use std::sync::atomic::Ordering::Relaxed;
+        for (i, d) in [t1 - t0, t2 - t1, t3 - t2, t4 - t3, t4.elapsed()].iter().enumerate() { UNGATED_NS[i].fetch_add(d.as_nanos() as u64, Relaxed); }
+    }
+    o
+}
+
+/// `ungated_rows` in one pool dispatch (`STRATA_NC_CPU_FAST=0`: the two-pass `ungated_rows`). The pairs are grouped by
+/// expert, so an expert several inputs picked (rows of a `serve --parallel` step) is read once for all of them. Work
+/// units in one queue: 256 up rows of an expert (with the clamped relu^2 and the Q8_K block of the activation they
+/// make, in the thread that computed them), then 64 down rows of an expert, each waiting until its expert's up units
+/// are done (all up units sit before any down unit in the queue, so they are taken, and finish). Each output is the
+/// same dot, scale, activation and block quantization as `ungated_rows`: the same bits. None where it does not apply
+/// (LoRA, float or odd-shaped experts).
+fn ungated_rows_fast(m: &Model, il: usize, xs: &[&[f32]], es: &[usize]) -> Option<Vec<f32>> {
+    use std::sync::atomic::{AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !std::env::var("STRATA_NC_CPU_FAST").is_ok_and(|v| v == "0"));
+    if !*ON || !m.loras.is_empty() || es.is_empty() { return None; }
+    let c = &m.cfg;
+    let (up, down) = (m.w.layer(il, "ffn_up_exps.weight").ok()?, m.w.layer(il, "ffn_down_exps.weight").ok()?);
+    let (du, dd) = (int_dot(up.ty)?, int_dot(down.ty)?);
+    let n = c.n_expert;
+    let (ff, width, k) = (up.rows / n, down.rows / n, es.len());
+    const UB: usize = 256;
+    const DR: usize = 64;
+    if ff % UB != 0 || down.cols != ff || up.cols % 256 != 0 { return None; }
+    let xq: Vec<Vec<Q8K>> = xs.iter().map(|x| quantize_q8k(x)).collect();
+    let x_of = |p: usize| p * xs.len() / k;  // as `batch_rows`: one x for all, or one a pair
+    // Groups of pairs by expert, in first-use order.
+    let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
+    for (p, &e) in es.iter().enumerate() {
+        match groups.iter_mut().find(|g| g.0 == e) { Some(g) => g.1.push(p), None => groups.push((e, vec![p])) }
+    }
+    let ng = groups.len();
+    let (bu, bd) = (ff / UB, width.div_ceil(DR));
+    let ups: Vec<Tensor> = groups.iter().map(|g| up.expert(g.0, n)).collect();
+    let dns: Vec<Tensor> = groups.iter().map(|g| down.expert(g.0, n)).collect();
+    let mut act = vec![0f32; k * ff];
+    let zero = Q8K { qs: [0; 256], bs: [0; 16], d: 0.0 };
+    let mut aq: Vec<Q8K> = vec![zero; k * bu];
+    let mut o = vec![0f32; k * width];
+    let (ap, qp, op) = (SendPtr(act.as_mut_ptr()), SendPtr(aq.as_mut_ptr()), SendPtr(o.as_mut_ptr()));
+    let done: Vec<AtomicUsize> = (0..ng).map(|_| AtomicUsize::new(0)).collect();
+    let next = AtomicUsize::new(0);
+    let total = ng * (bu + bd);
+    let clamp = c.relu2_clamp;
+    on_pool(|| {
+        let (ap, qp, op) = (ap, qp, op);
+        loop {
+            let u = next.fetch_add(1, Relaxed);
+            if u >= total { break; }
+            if u < ng * bu {
+                let (g, blk) = (u / bu, u % bu);
+                let t = &ups[g];
+                let rb = t.data.len() / t.rows;
+                for &p in &groups[g].1 {
+                    let xq = &xq[x_of(p)];
+                    // Safety: unit (g, blk) alone writes rows blk*UB.. of its pairs' activations, and their block blk.
+                    let a = unsafe { std::slice::from_raw_parts_mut(ap.0.add(p * ff + blk * UB), UB) };
+                    for (i, v) in a.iter_mut().enumerate() {
+                        let r = blk * UB + i;
+                        // The clamp's tanh only for positive inputs: relu^2 of anything else is 0 either way.
+                        let z = du(&t.data[r * rb..(r + 1) * rb], xq) * t.scale;
+                        *v = if z > 0.0 { crate::model::relu2_clamped(z, clamp) } else { 0.0 };
+                    }
+                    unsafe { *qp.0.add(p * bu + blk) = quantize_q8k_block(a) };
+                }
+                done[g].fetch_add(1, Release);
+            } else {
+                let v = u - ng * bu;
+                let (g, ch) = (v / bd, v % bd);
+                let mut spins = 0u32;
+                while done[g].load(Acquire) < bu {
+                    spins += 1;
+                    if spins < 4096 { std::hint::spin_loop() } else { std::thread::yield_now() }
+                }
+                let t = &dns[g];
+                let rb = t.data.len() / t.rows;
+                for &p in &groups[g].1 {
+                    let aq = unsafe { std::slice::from_raw_parts(qp.0.add(p * bu), bu) };
+                    for r in ch * DR..((ch + 1) * DR).min(width) {
+                        unsafe { *op.0.add(p * width + r) = dd(&t.data[r * rb..(r + 1) * rb], aq) * t.scale };
+                    }
+                }
+            }
+        }
+    });
+    Some(o)
+}
+
+/// `STRATA_UNGATED_PROF=1`: ns sums of `ungated_rows`' phases (setup, up pass, activation, down pass, LoRA), read and
+/// reset by `ungated_prof`.
+static UNGATED_PROF: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_UNGATED_PROF").is_some());
+static UNGATED_NS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+pub fn ungated_prof() -> [u64; 5] { UNGATED_NS.each_ref().map(|a| a.swap(0, std::sync::atomic::Ordering::Relaxed)) }
+
+/// `experts` of non-gated experts through `ungated_rows` (two `batch_rows` passes): the reference the faster
+/// decode paths are checked against (`examples/nc_cpu_expert_bench`).
+pub fn experts_reference(m: &Model, il: usize, h: &[f32], sel: &[(usize, f32)]) -> Vec<f32> {
+    let mut y = vec![0f32; expert_width(m, il)];
+    if sel.is_empty() || !experts_ungated(m, il) { return experts(m, il, h, sel); }
+    let es: Vec<usize> = sel.iter().map(|&(e, _)| e).collect();
+    let o = ungated_rows_two_pass(m, il, &[h], &es);
+    for (oj, &(_, w)) in o.chunks_exact(y.len()).zip(sel) {
+        for (yy, oo) in y.iter_mut().zip(oj) { *yy += w * oo; }
+    }
+    y
+}
+
+/// Weighted sum of the given routed experts of layer `il` applied to `h` (no router, no shared expert). `h` and the
+/// result are `expert_width` wide.
 pub fn experts(m: &Model, il: usize, h: &[f32], sel: &[(usize, f32)]) -> Vec<f32> {
     let c = &m.cfg;
-    let mut y = vec![0f32; c.n_embd];
+    let mut y = vec![0f32; expert_width(m, il)];
     if sel.is_empty() { return y; }
+    if experts_ungated(m, il) {
+        let es: Vec<usize> = sel.iter().map(|&(e, _)| e).collect();
+        let o = ungated_rows(m, il, &[h], &es);
+        for (oj, &(_, w)) in o.chunks_exact(y.len()).zip(sel) {
+            for (yy, oo) in y.iter_mut().zip(oj) { *yy += w * oo; }
+        }
+        return y;
+    }
     let t = |s: &str| m.w.layer(il, s).unwrap_or_else(|e| panic!("{e:#}"));
     let (gate, up, down) = (t("ffn_gate_exps.weight"), t("ffn_up_exps.weight"), t("ffn_down_exps.weight"));
     let (n, ff, k) = (c.n_expert, c.n_ff_exp, sel.len());
@@ -5364,12 +5537,12 @@ impl MultiExpertScratch {
 /// All tokens share the two parallel passes of `experts` (gate and up, then down), so a batch costs no more passes
 /// than one token: a pass per expert costs more in thread wake-ups than the experts two tokens share save.
 pub fn experts_multi(m: &Model, il: usize, hs: &[Vec<f32>], sels: &[Vec<(usize, f32)>]) -> Vec<Vec<f32>> {
-    let c = &m.cfg;
-    let mut ys = vec![vec![0f32; c.n_embd]; hs.len()];
+    let width = expert_width(m, il);
+    let mut ys = vec![vec![0f32; width]; hs.len()];
     // (token, expert, weight) of every routed expert, in token and router order.
     let pairs: Vec<(usize, usize, f32)> = sels.iter().enumerate().flat_map(|(t, s)| s.iter().map(move |&(e, w)| (t, e, w))).collect();
     let o = expert_rows(m, il, hs, &pairs);
-    for (oj, &(t, _, w)) in o.chunks_exact(c.n_embd).zip(&pairs) {
+    for (oj, &(t, _, w)) in o.chunks_exact(width).zip(&pairs) {
         for (yy, oo) in ys[t].iter_mut().zip(oj.iter()) { *yy += w * oo; }
     }
     ys
@@ -5385,6 +5558,10 @@ pub fn expert_rows(m: &Model, il: usize, hs: &[Vec<f32>], pairs: &[(usize, usize
 pub fn expert_rows_two_pass(m: &Model, il: usize, hs: &[Vec<f32>], pairs: &[(usize, usize, f32)]) -> Vec<f32> {
     let c = &m.cfg;
     if pairs.is_empty() { return vec![]; }
+    if experts_ungated(m, il) {
+        let xs: Vec<&[f32]> = pairs.iter().map(|&(t, ..)| hs[t].as_slice()).collect();
+        return ungated_rows(m, il, &xs, &pairs.iter().map(|&(_, e, _)| e).collect::<Vec<_>>());
+    }
     let t = |s: &str| m.w.layer(il, s).unwrap_or_else(|e| panic!("{e:#}"));
     let (gate, up, down) = (t("ffn_gate_exps.weight"), t("ffn_up_exps.weight"), t("ffn_down_exps.weight"));
     let (n, ff, k) = (c.n_expert, c.n_ff_exp, pairs.len());

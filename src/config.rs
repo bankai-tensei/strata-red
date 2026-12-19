@@ -6,6 +6,15 @@ use anyhow::{Context, bail, ensure};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayerKind { Delta, Attn }
 
+/// The FFN half of a layer. Models with per-layer FFN arrays (nemochonk) can have layers without one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FfnKind { None, Dense, Moe }
+
+/// Where the router's selection bias (`exp_probs_b.bias`) is added before the top-k: to the gate activations
+/// (`score`, e.g. sigmoid outputs) or to the raw router logits (`logit`). The weights always use the unbiased scores.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouterBias { None, Score, Logit }
+
 /// Standalone EAGLE3 1-layer draft head parameters.
 #[derive(Clone, Debug)]
 pub struct Eagle3Config {
@@ -63,10 +72,15 @@ struct Arch {
     k_interleave: bool,
     /// Canonical tensor suffix to this architecture's suffix.
     aliases: &'static [(&'static str, &'static str)],
+    /// `attention.head_count_kv`, `feed_forward_length`, `expert_feed_forward_length` and `expert_used_count` may
+    /// be per-layer arrays (elsewhere they must be scalars: an array reads as 0, as before).
+    per_layer: bool,
 }
 
 fn arch(name: &str) -> Option<Arch> {
     const FFN_NORM: &[(&str, &str)] = &[("post_attention_norm.weight", "ffn_norm.weight")];
+    // NemoChonk names its DeltaProduct out projection like attention's and keeps `.weight` on `ssm_a`.
+    const NEMOCHONK: &[(&str, &str)] = &[("ssm_out.weight", "attn_output.weight"), ("ssm_a", "ssm_a.weight")];
     const SENSENOVA_LOOP: &[(&str, &str)] = &[
         ("mhc_attn.weight", "hc_attn_fn.weight"),
         ("mhc_attn.bias", "hc_attn_fn.bias"),
@@ -74,15 +88,18 @@ fn arch(name: &str) -> Option<Arch> {
         ("mhc_ffn.bias", "hc_ffn_fn.bias"),
     ];
     Some(match name {
-        "qwen35" | "qwen35moe" => Arch { hybrid: true, q_gate: true, k_interleave: false, aliases: &[] },
+        "qwen35" | "qwen35moe" => Arch { hybrid: true, q_gate: true, k_interleave: false, aliases: &[], per_layer: false },
         // SenseNova-Loop: Qwen3.5 hybrid DeltaNet/Attn with shared-weight looped middle layers and mHC Sinkhorn routing.
-        "sensenova_loop" => Arch { hybrid: true, q_gate: true, k_interleave: false, aliases: SENSENOVA_LOOP },
+        "sensenova_loop" => Arch { hybrid: true, q_gate: true, k_interleave: false, aliases: SENSENOVA_LOOP, per_layer: false },
         // Qwen3.8-Flash-Next: qwen35-style DeltaNet pairing, plus hyper-connections and PLE read from metadata.
-        "qwen4exp" => Arch { hybrid: true, q_gate: true, k_interleave: false, aliases: &[] },
-        "qwen3next" => Arch { hybrid: true, q_gate: true, k_interleave: true, aliases: &[] },
+        "qwen4exp" => Arch { hybrid: true, q_gate: true, k_interleave: false, aliases: &[], per_layer: false },
+        "qwen3next" => Arch { hybrid: true, q_gate: true, k_interleave: true, aliases: &[], per_layer: false },
+        // Mistral NemoChonk: Gated DeltaProduct / NoPE MQA + DSA hybrid with static hyper-connections and a latent
+        // shortcut MoE; the layer map comes from the per-layer head_count_kv / FFN arrays.
+        "nemochonk" => Arch { hybrid: true, q_gate: false, k_interleave: false, aliases: NEMOCHONK, per_layer: true },
         // Recursive Flint: Qwen-style attention with sliding windows, per-head QK norms and attention sinks.
-        "flint" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: FFN_NORM },
-        "qwen3" | "qwen3moe" | "minicpm5_moe" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: FFN_NORM },
+        "flint" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: FFN_NORM, per_layer: false },
+        "qwen3" | "qwen3moe" | "minicpm5_moe" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: FFN_NORM, per_layer: false },
         _ => return None,
     })
 }
@@ -361,6 +378,49 @@ pub struct ModelConfig {
     pub idx_top_k: usize,
     /// Mixer of each main layer (MTP layers are attention).
     pub layers: Vec<LayerKind>,
+    /// Per-layer values of keys that may be arrays (`attention.head_count_kv`, `feed_forward_length`,
+    /// `expert_feed_forward_length`, `expert_used_count`), one entry per block including MTP blocks. Empty when the
+    /// key is a scalar; the scalar fields (`n_head_kv`, `n_ff`, ...) then hold the value, else the largest entry.
+    pub n_head_kv_layer: Vec<usize>,
+    pub n_ff_layer: Vec<usize>,
+    pub n_ff_exp_layer: Vec<usize>,
+    pub n_expert_used_layer: Vec<usize>,
+    /// FFN kind of each block, from the per-layer FFN arrays (empty: dense before `n_dense`, MoE after).
+    pub ffn_kinds: Vec<FfnKind>,
+    /// Ungated FFNs with the clamped squared ReLU `relu(c tanh(x / c))^2` (c = this; nemochonk 16) for the dense
+    /// FFN, the routed and the shared experts; 0 = SwiGLU with a gate matrix.
+    pub relu2_clamp: f32,
+    /// DeltaNet updates per token (Gated DeltaProduct's Householder count; 1 = Gated DeltaNet). With more than one,
+    /// the k / v / beta rows are step-major ([step][head][dim]), the decay is applied once before the first update
+    /// and the query is read once after the last.
+    pub ssm_steps: usize,
+    /// q, k and v of the DeltaNet layers are separate matrices (`attn_q`, `attn_k`, `attn_v`) instead of
+    /// `attn_qkv`; their outputs are concatenated in that order before the conv.
+    pub ssm_split_qkv: bool,
+    /// The DeltaNet output is gated before the per-head RMSNorm (`rmsnorm(o * silu(z)) * w`, with one weight per
+    /// value channel of every head, `ssm_norm` d_inner wide) instead of `rmsnorm(o) * w[dv] * act(z)`.
+    pub ssm_gate_first: bool,
+    /// Epsilon of the DeltaNet q / k L2 norms.
+    pub ssm_l2_eps: f32,
+    /// Static hyper-connections (nemochonk): `hc_n` residual streams mixed with fixed, already activated
+    /// `hc_{attn,ffn}_{read,write,mix}` weights; `hc_head_read` before `output_norm`. The dynamic qwen4exp kind
+    /// (`hc_rank`, `*_down` / `*_up` matrices) is the other meaning of `hc_n > 0`.
+    pub hc_static: bool,
+    /// Latent MoE width: the routed experts run in a `moe_latent`-wide space between `ffn_latent_down` and
+    /// `ffn_latent_up`, with `ffn_routed_norm` on their weighted sum (0 = experts read and write `n_embd`).
+    pub moe_latent: usize,
+    /// The router and `ffn_latent_down` read the shortcut `rmsnorm(read(hc_moe_read); ffn_pre_exp_norm)`, taken
+    /// from the streams before the mixer wrote; the shared expert reads the usual post-mixer FFN input.
+    pub moe_shortcut: bool,
+    /// Selection bias of the router (MiniCPM5 keeps its own path and leaves this `None`).
+    pub router_bias: RouterBias,
+    /// Attention q / k RMSNorms (`attn_q_norm`, `attn_k_norm`); MiniCPM5 and nemochonk have none.
+    pub attn_qk_norm: bool,
+    /// DeepSeek-style lightning indexer (nemochonk DSA): per-token LayerNormed keys, `idx_n_head` relu scores
+    /// weighted by `indexer.proj`, top `idx_top_k` cells. Dense while a row sees at most `idx_top_k` cells.
+    pub idx_dsa: bool,
+    /// LayerNorm epsilon (`attention.layer_norm_epsilon`; the DSA indexer norms), 0 when absent.
+    pub ln_eps: f32,
     pub q_gate: bool,
     pub k_interleave: bool,
     pub aliases: &'static [(&'static str, &'static str)],
@@ -396,8 +456,25 @@ impl ModelConfig {
                 _ => v.as_u64().unwrap_or(0) != 0,
             }).collect()))
         };
+        // A key that is an integer per block (llama.cpp `get_key_or_arr`): None for a scalar or a missing key.
+        let per_layer = |k: &str| -> anyhow::Result<Option<Vec<usize>>> {
+            if !a.per_layer { return Ok(None); }
+            let key = format!("{arch}.{k}");
+            let Some(a) = g.meta.get(&key).and_then(|v| v.as_arr()) else { return Ok(None) };
+            anyhow::ensure!(a.len() >= n_layer, "{key} has {} entries for {n_layer} layers", a.len());
+            a.iter().map(|v| v.as_u64().map(|v| v as usize).with_context(|| format!("{key}: not an integer"))).collect::<anyhow::Result<Vec<_>>>().map(Some)
+        };
+        let n_head_kv_layer = per_layer("attention.head_count_kv")?.unwrap_or_default();
+        let n_ff_layer = per_layer("feed_forward_length")?.unwrap_or_default();
+        let n_ff_exp_layer = per_layer("expert_feed_forward_length")?.unwrap_or_default();
+        let n_expert_used_layer = per_layer("expert_used_count")?.unwrap_or_default();
+        // The scalar value of a key that may be an array: its largest entry (the buffer size every layer fits in).
+        let scalar_or_max = |k: &str, arr: &[usize]| if arr.is_empty() { opt(k) } else { arr.iter().copied().max().unwrap_or(0) };
         let layers: Vec<LayerKind> = if let Some(rec) = flags("attention.recurrent_layers")? {
             rec.into_iter().map(|r| if r { LayerKind::Delta } else { LayerKind::Attn }).collect()
+        } else if a.hybrid && !n_head_kv_layer.is_empty() {
+            // llama.cpp nemochonk: a block without KV heads is recurrent.
+            n_head_kv_layer[..n_layer].iter().map(|&n| if n == 0 { LayerKind::Delta } else { LayerKind::Attn }).collect()
         } else if a.hybrid {
             let every = match opt("full_attention_interval") { 0 => 4, v => v };
             (0..n_layer).map(|il| if (il + 1) % every == 0 { LayerKind::Attn } else { LayerKind::Delta }).collect()
@@ -486,7 +563,25 @@ impl ModelConfig {
             }
         }).collect();
         let swa = flags("attention.sliding_window_pattern")?.unwrap_or_else(|| vec![false; n_layer]);
-        let rope_layer = flags("attention.rope_pattern")?.unwrap_or_else(|| vec![true; n_layer]);
+        // NemoChonk (static hyper-connections, DSA, latent shortcut MoE, DeltaProduct, NoPE attention).
+        let nemochonk = arch == "nemochonk";
+        // NemoChonk writes `rope.freq_base`, but neither its attention nor its indexer rotates (NoPE).
+        let rope_layer = if nemochonk { vec![false; n_layer] } else { flags("attention.rope_pattern")?.unwrap_or_else(|| vec![true; n_layer]) };
+        let ffn_kinds: Vec<FfnKind> = if n_ff_layer.is_empty() && n_ff_exp_layer.is_empty() { Vec::new() } else {
+            let len = n_ff_layer.len().max(n_ff_exp_layer.len());
+            (0..len).map(|il| {
+                if n_ff_exp_layer.get(il).copied().unwrap_or(0) > 0 { FfnKind::Moe }
+                else if n_ff_layer.get(il).copied().unwrap_or(0) > 0 { FfnKind::Dense }
+                else { FfnKind::None }
+            }).collect()
+        };
+        let router_bias = if !nemochonk { RouterBias::None } else {
+            match g.meta.get(&format!("{arch}.router_bias_space")).and_then(|v| v.as_str()) {
+                Some("score") => RouterBias::Score,
+                Some("logit") => RouterBias::Logit,
+                v => bail!("unsupported {arch}.router_bias_space {v:?} (expected 'score' or 'logit')"),
+            }
+        };
         let n_swa = opt("attention.sliding_window");
         anyhow::ensure!(!swa.contains(&true) || n_swa > 0, "sliding-window layers without attention.sliding_window");
         let emb = g.tensors.get("token_embd.weight").context("missing tensor token_embd.weight")?;
@@ -495,7 +590,7 @@ impl ModelConfig {
             n_nextn,
             n_embd,
             n_head,
-            n_head_kv: req("attention.head_count_kv")?,
+            n_head_kv: if n_head_kv_layer.is_empty() { req("attention.head_count_kv")? } else { scalar_or_max("attention.head_count_kv", &n_head_kv_layer) },
             head_dim,
             n_rot: match opt("rope.dimension_count") { 0 => head_dim, v => v },
             mrope_sections: g.meta.get(&format!("{arch}.rope.dimension_sections")).and_then(|v| v.as_arr()).and_then(|a| {
@@ -507,14 +602,14 @@ impl ModelConfig {
             rope_base: f("rope.freq_base").unwrap_or(10000.0),
             eps: f("attention.layer_norm_rms_epsilon").context("missing rms epsilon")?,
             n_vocab: emb.dims[1] as usize,
-            n_ff: opt("feed_forward_length"),
+            n_ff: scalar_or_max("feed_forward_length", &n_ff_layer),
             n_expert,
-            n_expert_used: opt("expert_used_count"),
-            n_ff_exp: opt("expert_feed_forward_length"),
+            n_expert_used: scalar_or_max("expert_used_count", &n_expert_used_layer),
+            n_ff_exp: scalar_or_max("expert_feed_forward_length", &n_ff_exp_layer),
             n_ff_shexp: if arch == "minicpm5_moe" { opt("expert_feed_forward_length") * opt("expert_shared_count") } else { opt("expert_shared_feed_forward_length") },
             n_dense,
             expert_weights_scale: f("expert_weights_scale").unwrap_or(0.0),
-            router_sigmoid: matches!(arch.as_str(), "flint" | "minicpm5_moe") && opt("expert_gating_func") == 2,
+            router_sigmoid: matches!(arch.as_str(), "flint" | "minicpm5_moe" | "nemochonk") && opt("expert_gating_func") == 2,
             hadamard: Hadamard::from_gguf(g)?,
             n_swa,
             swa,
@@ -535,6 +630,24 @@ impl ModelConfig {
             idx_head_dim: opt("attention.indexer.key_length"),
             idx_top_k: opt("attention.indexer.top_k"),
             layers,
+            n_head_kv_layer,
+            n_ff_layer,
+            n_ff_exp_layer,
+            n_expert_used_layer,
+            ffn_kinds,
+            relu2_clamp: if nemochonk { 16.0 } else { 0.0 },
+            // llama.cpp hard-codes NemoChonk's 3 Householder updates (`ssm_householder_count`).
+            ssm_steps: if nemochonk { match opt("ssm.householder_count") { 0 => 3, v => v } } else { 1 },
+            ssm_split_qkv: nemochonk,
+            ssm_gate_first: nemochonk,
+            ssm_l2_eps: if nemochonk { 1e-6 } else { f("attention.layer_norm_rms_epsilon").unwrap_or(0.0) },
+            hc_static: nemochonk,
+            moe_latent: opt("moe_latent_size"),
+            moe_shortcut: nemochonk,
+            router_bias,
+            attn_qk_norm: !matches!(arch.as_str(), "minicpm5_moe" | "nemochonk"),
+            idx_dsa: nemochonk,
+            ln_eps: f("attention.layer_norm_epsilon").unwrap_or(0.0),
             q_gate: a.q_gate,
             k_interleave: a.k_interleave,
             aliases: a.aliases,
@@ -546,12 +659,62 @@ impl ModelConfig {
         let (nk, nv) = (c.ssm_n_group, c.ssm_dt_rank);
         anyhow::ensure!(!has_delta || (nk > 0 && nv > 0 && nv % nk == 0 && c.ssm_d_inner % nv == 0),
             "bad ssm dims: group_count {nk}, time_step_rank {nv}, inner_size {}", c.ssm_d_inner);
+        if nemochonk { c.check_nemochonk(g)?; }
         Ok(c)
+    }
+
+    /// The shapes the static hyper-connection / DeltaProduct / DSA / latent MoE code assumes (llama.cpp
+    /// `llama_model_nemochonk::load_arch_hparams` checks the same).
+    fn check_nemochonk(&self, g: &Gguf) -> anyhow::Result<()> {
+        let n = self.n_layer;
+        ensure!((1..=4).contains(&self.hc_n), "nemochonk: {} hyper-connection streams (1 to 4 supported)", self.hc_n);
+        ensure!(!self.n_head_kv_layer.is_empty(), "nemochonk: attention.head_count_kv must be an array (0 marks a DeltaProduct block)");
+        ensure!(self.n_nextn == 0, "nemochonk: the MTP block is not supported yet");
+        if self.layers.contains(&LayerKind::Delta) {
+            ensure!(self.ssm_n_group == self.ssm_dt_rank && self.ssm_d_inner % self.ssm_dt_rank == 0 && self.ssm_conv >= 2 && self.ssm_steps >= 1,
+                "nemochonk: DeltaProduct needs group_count == time_step_rank (got {} and {}), inner_size divisible by it and conv_kernel >= 2",
+                self.ssm_n_group, self.ssm_dt_rank);
+        }
+        for il in 0..n {
+            let kv = self.n_head_kv_layer[il];
+            ensure!(kv == 0 || kv == self.n_head_kv, "nemochonk: layer {il} has {kv} KV heads, the attention layers {}", self.n_head_kv);
+            if self.ffn_kind(il) == FfnKind::Moe {
+                ensure!(self.n_expert > 0 && self.moe_latent > 0, "nemochonk: MoE layer {il} without experts or moe_latent_size");
+                let used = self.n_expert_used_at(il);
+                ensure!(used > 0 && used <= self.n_expert, "nemochonk: layer {il} selects {used} of {} experts", self.n_expert);
+            }
+        }
+        if self.layers.contains(&LayerKind::Attn) {
+            ensure!(self.idx_top_k > 0 && self.idx_n_head > 0 && self.idx_head_dim > 0 && self.ln_eps > 0.0,
+                "nemochonk: the attention layers need attention.indexer.{{head_count,key_length,top_k}} and attention.layer_norm_epsilon");
+        }
+        ensure!(g.tensors.contains_key("hc_head_read.weight"), "nemochonk: missing tensor hc_head_read.weight");
+        Ok(())
     }
 
     pub fn is_moe(&self) -> bool { self.n_expert > 0 }
     /// Layer `il` uses the MoE FFN (dense-lead architectures start with `n_dense` dense layers).
-    pub fn is_moe_layer(&self, il: usize) -> bool { self.n_expert > 0 && il >= self.n_dense }
+    pub fn is_moe_layer(&self, il: usize) -> bool { self.ffn_kind(il) == FfnKind::Moe }
+    /// FFN kind of block `il`: from the per-layer FFN arrays, else dense before `n_dense` and MoE after.
+    pub fn ffn_kind(&self, il: usize) -> FfnKind {
+        match self.ffn_kinds.get(il) {
+            Some(&k) => k,
+            None if self.n_expert > 0 && il >= self.n_dense => FfnKind::Moe,
+            None => FfnKind::Dense,
+        }
+    }
+    /// Experts selected per token in block `il` (`expert_used_count` may be an array).
+    pub fn n_expert_used_at(&self, il: usize) -> usize { self.n_expert_used_layer.get(il).copied().unwrap_or(self.n_expert_used) }
+    /// KV heads of block `il` (0 on recurrent blocks of models with a per-layer `head_count_kv`).
+    pub fn n_head_kv_at(&self, il: usize) -> usize { self.n_head_kv_layer.get(il).copied().unwrap_or(self.n_head_kv) }
+    /// Channels of a DeltaNet layer's conv: q, then `ssm_steps` k's and v's (`d_inner + 2 nk dk` for one step).
+    pub fn ssm_channels(&self) -> usize {
+        let qk = self.ssm_n_group * self.ssm_d_state;
+        qk + self.ssm_steps.max(1) * (qk + self.ssm_d_inner)
+    }
     /// DeltaNet value head size (0 without DeltaNet layers).
     pub fn ssm_dv(&self) -> usize { self.ssm_d_inner / self.ssm_dt_rank.max(1) }
+    /// Width of a routed expert's input and output: the latent space of a latent MoE, else n_embd (the CPU worker's
+    /// mailbox rows).
+    pub fn moe_io(&self) -> usize { if self.moe_latent > 0 { self.moe_latent } else { self.n_embd } }
 }

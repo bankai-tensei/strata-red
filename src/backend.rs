@@ -192,6 +192,18 @@ pub fn check_margin(bytes: usize, free: usize, margin: usize) -> anyhow::Result<
     Ok(())
 }
 
+/// Host-to-device copies on a thread and a queue of their own, beside the decode step (`Backend::async_upload`).
+pub trait AsyncUpload: Send {
+    /// Copy each (host address, bytes, device address), then let a model larger than RAM drop the host pages
+    /// (`weights::cold`). `id` comes back from `done` once every copy of it has landed in device memory. The host
+    /// ranges must stay mapped and the device ranges unused by kernels until then.
+    fn submit(&mut self, id: u64, parts: Vec<(usize, usize, u64)>);
+    /// The ids that landed since the last call.
+    fn done(&mut self) -> Vec<u64>;
+    /// Wait for every submitted id; the ones not returned before. Ids of a failed thread never come back.
+    fn drain(&mut self) -> Vec<u64>;
+}
+
 pub trait Backend: Send {
     /// "cuda", "vulkan" or "hip".
     fn name(&self) -> &'static str;
@@ -210,6 +222,10 @@ pub trait Backend: Send {
     /// Zeroed buffer of `bytes` in host RAM the device reads over PCIe (CUDA: mapped pinned memory). Backends
     /// without it fall back to device memory.
     fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> { self.alloc(bytes) }
+    /// `alloc_host` for a cache only the GPU reads (a sparse layer's K/V): the CPU attention never touches it, so
+    /// the memory need not be coherent with the CPU. HIP allocates it non-coherent here, which is measurably cheaper
+    /// to read from the GPU; the default is `alloc_host`.
+    fn alloc_host_gpu_reads(&self, bytes: usize) -> anyhow::Result<Buf> { self.alloc_host(bytes) }
     /// Decode attention of `nt` tokens over a host-RAM cache (`alloc_host`) computed on the CPU, written to `out`
     /// with the output gate `qg` applied. Ok(false): not supported here, use `attn_decode_q`.
     fn attn_host(&self, _q: u64, _kc: u64, _vc: u64, _qg: u64, _out: u64, _step: u64, _nh: usize, _nkv: usize, _hd: usize, _scale: f32, _nt: usize) -> anyhow::Result<bool> { Ok(false) }
@@ -238,6 +254,15 @@ pub trait Backend: Send {
     /// `main_waits`/`side_waits` hold the other queue there. A backend with one queue copies in order with its
     /// kernels, so these defaults are already correct.
     fn htod_side(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> { self.htod(src, dst, off) }
+    /// `htod` for large streamed copies (NemoChonk's prefill expert staging): where the backend stages through a host
+    /// ring, smaller ring pieces so the host copy of one runs beside the DMA of the one before, each piece copied by
+    /// several threads. The same bytes land as with `htod`.
+    fn htod_wide(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> { self.htod(src, dst, off) }
+    /// `htod_wide` on the second queue (`htod_side`'s), ordered against the main one with the marks below.
+    fn htod_wide_side(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> { self.htod_side(src, dst, off) }
+    /// `htod_wide`'s host side since the last call (then reset): ns copying into the ring, ns waiting for the ring to
+    /// free, bytes. Zeros where the backend has no ring.
+    fn wide_stats(&self) -> [u64; 3] { [0; 3] }
     /// Page-lock `data` (host memory that outlives this backend, such as the mapped model file), so `htod` from it
     /// is a DMA without a copy through a staging buffer. False when the backend does not do that.
     fn pin_host(&self, _data: &[u8]) -> anyhow::Result<bool> { Ok(false) }
@@ -311,6 +336,8 @@ pub trait Backend: Send {
     /// saved state of each `--parallel` slot), so that it takes RAM instead of VRAM. `None` where the backend has
     /// none; the caller then allocates VRAM.
     fn host_buf(&self, _bytes: usize) -> anyhow::Result<Option<Buf>> { Ok(None) }
+    /// A copy thread for expert swaps (HIP), or None.
+    fn async_upload(&self) -> Option<Box<dyn AsyncUpload>> { None }
 
     /// Refuse, before any weight is uploaded, if a pipeline these weight types (`GpuModel`'s upload types) need would
     /// exceed the device's shared-memory limit; `verbose` also lists each checked (kernel, specialization) pair.
@@ -703,6 +730,25 @@ pub trait Backend: Send {
     }
     /// Causal conv + SiLU over `t` tokens of `ch` channels, then roll the conv state forward (snapshots as in `deltanet`).
     fn conv_seq(&self, qkv: u64, state: u64, w: u64, y: u64, ch: usize, kw: usize, t: usize, snap: u64, nsnap: usize) -> anyhow::Result<()>;
+    /// Store one DFlash target layer at [token, layer, channel]. For hyper-connections,
+    /// collapse streams with the same constant gate as decode. Scratch holds one tile.
+    fn dflash_capture(&self, x: &Buf, out: &Buf, gate: &Buf, scratch: &Buf, n: usize, hc: usize, nt: usize, layer: usize, layers: usize) -> anyhow::Result<()> {
+        let tile = if hc == 0 { nt } else { scratch.len() / (4 * n) };
+        for start in (0..nt).step_by(tile) {
+            let rows = tile.min(nt - start);
+            let (src, base) = if hc > 0 {
+                self.hc_mix(x.addr() + (4 * start * hc * n) as u64, gate.addr(), scratch.addr(), n, hc, rows)?;
+                (scratch, 0)
+            } else { (x, start) };
+            self.batch(&mut || {
+                for r in 0..rows {
+                    self.dtod(src, 4 * (base + r) * n, out, 4 * ((start + r) * layers + layer) * n, 4 * n)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
     /// Grouped dynamic causal convolution for DFlash2 (`part = 0` prepare, `part = 1` finish).
     fn dflash2_conv(&self, x: u64, dyn_w: u64, base: u64, out: u64, h: usize, gs: usize, k: usize, t: usize, part: usize) -> anyhow::Result<()>;
     /// `qg` 0: no output gate.
@@ -730,6 +776,13 @@ pub trait Backend: Send {
                            _hd: usize, _scale: f32, _sel: u64, _sst: usize) -> anyhow::Result<()> {
         anyhow::bail!("{}: QSA gather prefill not implemented", self.name())
     }
+    /// NemoChonk prefill: `attn_prefill_gather`'s rows (sel lists, no gate) for a query group of 16 and head_dim 256 on
+    /// the matrix cores; Q and the softmax weights are rounded to f16. Only where `has_nc_gather_wmma`.
+    fn nc_attn_gather_wmma(&self, _q: u64, _kc: u64, _vc: u64, _out: u64, _step: u64, _t: usize, _nh: usize, _nkv: usize, _hd: usize,
+                           _scale: f32, _sel: u64, _sst: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nc_attn_gather_wmma not implemented", self.name())
+    }
+    fn has_nc_gather_wmma(&self) -> bool { false }
     /// `attn_prefill_gather` is available: prefill may hand eligible QSA rows to it at depth. False keeps the tile
     /// sweep for unsupported KV layouts or backends without a gather implementation.
     fn has_qsa_gather(&self) -> bool { false }
@@ -784,8 +837,8 @@ pub trait Backend: Send {
         self.rms_norm_streams(r, w, xn, n, hc, nt, eps, xq)
     }
     /// Whether `rms_norm_streams` and `hc_write_norm` write `xq` inside their own launch and `gemvq2_silu` reads it:
-    /// the hyper-connection read then asks the norm for it.
-    fn hc_norm_xq(&self) -> bool { false }
+    /// the hyper-connection read then asks the norm for it. `n`: the stream width (n_embd).
+    fn hc_norm_xq(&self, _n: usize) -> bool { false }
     /// `gemvn(up, lo, ..)` (x rows `up.cols` apart) into a scratch g and then `hc_mix_q(xn, g, out, n, hc, nt, xq)`, in
     /// one launch where the backend can (false: nothing was run, the caller runs the two). The scratch is not written.
     fn hc_up_mix_q(&self, _up: &GpuTensor, _lo: u64, _xn: u64, _out: u64, _n: usize, _hc: usize, _nt: usize, _xq: u64) -> anyhow::Result<bool> { Ok(false) }
@@ -842,6 +895,76 @@ pub trait Backend: Send {
     /// MiniCPM5 selects sigmoid router scores plus bias, but weights the chosen experts with the unbiased scores.
     fn minicpm5_moe_route(&self, _p: u64, _bias: u64, _n: usize, _k: usize, _extra_scale: f32, _table: u64, _ids: u64, _wts: u64, _slots: u64, _wh: u64, _h: u64, _mb: u64, _nh: usize, _h_off: usize, _step: u64, _t: usize, _pid: u64, _hid: u64, _hmin: i32) -> anyhow::Result<()> {
         anyhow::bail!("{}: MiniCPM5 routing is not implemented", self.name())
+    }
+    // ---- NemoChonk (`ModelConfig::hc_static`, `gpu_model::nemochonk`); the kernels are the `nc_*` ones in kernels.cu.
+    /// out[t] = sum_s w[s] r[t][s] over `hc` streams of n (the static hyper-connection read, before its norm).
+    fn nc_hc_read(&self, _r: u64, _w: u64, _out: u64, _n: usize, _hc: usize, _nt: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: NemoChonk kernels are not implemented", self.name())
+    }
+    /// Single-token quantized GEMVs of the loaded model run one row a warp instead of the rows-per-warp rule (HIP; a
+    /// no-op elsewhere). NemoChonk on gfx1201: 14.4 -> 13.7 ms of GPU time a token.
+    fn set_gemv_one_row(&self, _on: bool) {}
+    /// NemoChonk's stream write (`nc_hc_write`, when `write` = Some((mix, w, u, u2))), then for one or two sets
+    /// (read weights, gamma, out, int8 rows; set1[0] = 0 for none) `nc_hc_read` and `rms_norm_q` with strides n, and
+    /// `nc_zero(z, zn, nt)` when z != 0, in one launch with the same bits. Ok(false): not available, nothing launched.
+    #[allow(clippy::too_many_arguments)]
+    fn nc_hc_rwn(&self, _r: u64, _n: usize, _hc: usize, _write: Option<[u64; 4]>, _set0: [u64; 4], _set1: [u64; 4], _z: (u64, usize), _nt: usize,
+                 _eps: f32) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+    /// r_i = sum_j mix[i][j] r_j + w_i (u + u2) per element, u2 = 0 for none (the static write).
+    fn nc_hc_write(&self, _r: u64, _mix: u64, _w: u64, _u: u64, _u2: u64, _n: usize, _hc: usize, _nt: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: NemoChonk kernels are not implemented", self.name())
+    }
+    /// x = relu(c tanh(x / c))^2 in place over n values.
+    fn nc_relu2(&self, _x: u64, _n: usize, _c: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: NemoChonk kernels are not implemented", self.name())
+    }
+    /// `nc_relu2` over `rows` rows of n, also quantized into xq for the down GEMV; returns xq (0: use the floats).
+    fn nc_relu2_q(&self, _x: u64, _n: usize, _rows: usize, _c: f32, _xq: u64) -> anyhow::Result<u64> {
+        anyhow::bail!("{}: NemoChonk kernels are not implemented", self.name())
+    }
+    /// x = 0 over `rows` rows of n.
+    fn nc_zero(&self, _x: u64, _n: usize, _rows: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: NemoChonk kernels are not implemented", self.name())
+    }
+    /// Gated DeltaProduct over `t` tokens of one state (`tab` = 0), or one token for each of `rows` states in the pointer
+    /// table `tab` (state of row r at tab[2r + 1]). See `nc_deltaprod` in kernels.cu.
+    fn nc_deltaprod(&self, _y: u64, _s: u64, _beta: u64, _alpha: u64, _dtb: u64, _a: u64, _o: u64, _nk: usize, _nv: usize, _dk: usize, _dv: usize,
+                    _p: usize, _scale: f32, _l2eps: f32, _t: usize, _ych: usize, _tab: u64, _rows: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: NemoChonk kernels are not implemented", self.name())
+    }
+    /// o_h = rmsnorm(o_h * silu(z_h)) * w[(h % wh) n ..] over `heads` heads of n; also quantized into xq (returns it, 0 none).
+    fn nc_norm_gate(&self, _o: u64, _w: u64, _z: u64, _n: usize, _heads: usize, _wh: usize, _eps: f32, _xq: u64) -> anyhow::Result<u64> {
+        anyhow::bail!("{}: NemoChonk kernels are not implemented", self.name())
+    }
+    /// LayerNorm with bias of `rows` rows of n.
+    fn nc_layer_norm(&self, _x: u64, _xs: usize, _w: u64, _b: u64, _out: u64, _os: usize, _n: usize, _rows: usize, _eps: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: NemoChonk kernels are not implemented", self.name())
+    }
+    /// The DSA indexer key (LayerNorm of the raw rows of d) of `rows` tokens at their positions in the key cache `ik`
+    /// (positions step[0] + t), or with `tab` one row a slot (position step[2r], cache tab[2r]).
+    fn nc_dsa_key(&self, _raw: u64, _w: u64, _b: u64, _ik: u64, _step: u64, _d: usize, _rows: usize, _eps: f32, _tab: u64) -> anyhow::Result<()> {
+        anyhow::bail!("{}: NemoChonk kernels are not implemented", self.name())
+    }
+    /// Lightning-indexer scores of every visible cell of `rows` query rows (rows that see more than `top` cells; `cells`:
+    /// the most cells a row sees, for the grid).
+    fn nc_dsa_score(&self, _iq: u64, _iw: u64, _ik: u64, _score: u64, _step: u64, _nh: usize, _wsc: f32, _nbs: usize, _top: usize, _rows: usize,
+                    _cells: usize, _tab: u64) -> anyhow::Result<()> {
+        anyhow::bail!("{}: NemoChonk kernels are not implemented", self.name())
+    }
+    /// The top `top` cells of each score row as `sel` rows ([count, cells...], -1 dense), ties as libstdc++'s partial_sort.
+    fn nc_dsa_select(&self, _score: u64, _sel: u64, _heap: u64, _step: u64, _nbs: usize, _top: usize, _sst: usize, _rows: usize, _tab: bool) -> anyhow::Result<()> {
+        anyhow::bail!("{}: NemoChonk kernels are not implemented", self.name())
+    }
+    /// `moe_route` with the NemoChonk router: sigmoid gate, selection bias in score (space 1) or logit (2) space.
+    fn nc_moe_route(&self, _p: u64, _n: usize, _k: usize, _extra_scale: f32, _table: u64, _ids: u64, _wts: u64, _slots: u64, _wh: u64, _h: u64, _mb: u64,
+                    _nh: usize, _h_off: usize, _step: u64, _t: usize, _pid: u64, _hid: u64, _hmin: i32, _bias: u64, _space: i32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: NemoChonk kernels are not implemented", self.name())
+    }
+    /// `kv_store` of one token a row: row t at position step[2t] of the caches at kvt[2t] (K) and kvt[2t + 1] (V).
+    fn nc_kv_store_rows(&self, _k: u64, _v: u64, _kvt: u64, _n: usize, _step: u64, _hd: usize, _rows: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: NemoChonk kernels are not implemented", self.name())
     }
     /// Multiply an attention output by the sigmoid of a separate, equally sized gate.
     fn sigmoid_mul(&self, _x: u64, _gate: u64, _n: usize) -> anyhow::Result<()> {

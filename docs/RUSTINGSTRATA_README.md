@@ -8,9 +8,9 @@ step and no ggml, and it has a chat page and an OpenAI-compatible server.
 
 Supported models: Qwen3, Qwen3-Next, Qwen3.5/3.6, Qwen3.8-Flash-Next, Qwen4-35B-A3B, MiniCPM5, Recursive Flint, Gemma 4,
 DeepSeek-V4.1-Flash, GLM-5.3-Flash, Hy4-flash, Inkling 2 Mini, Kolibri 1.1, GigaChat 4 and Ternary Bonsai 2. The GGUF
-types and the notes for each model are in [docs/MODELS.md](MODELS.md).
+types and the notes for each model are in [docs/MODELS.md](docs/MODELS.md).
 
-Version 1.8.4.
+Version 1.8.6.
 
 ## Numbers
 
@@ -40,7 +40,7 @@ the same machine. The load script is `tools/loadtest.py`: N streamed chats at on
 - The 27 GB MoE file does not fit on the 12 GB card, so vLLM was not run on it.
 - The MoE column moves by about 30% between runs on this machine.
 
-The method, Vulkan, the other models and the quality checks are in [docs/BENCHMARKS.md](BENCHMARKS.md).
+The method, Vulkan, the other models and the quality checks are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Install
 
@@ -72,19 +72,19 @@ updated with that package manager.
 
 | Backend | Needs |
 |---|---|
-| CUDA | An NVIDIA driver with the CUDA NVRTC library. Volta (sm_70), Turing (sm_75) and Ampere or newer (sm_80+). |
-| Vulkan | A Vulkan 1.3 driver with int8/16/64 and subgroup size 32 or a fixed 64. shaderFloat64 is used where present; without it (Intel Arc) the FP64-free kernel variants run, see [docs/INTEL_ARC.md](INTEL_ARC.md). |
-| HIP | A ROCm runtime with hiprtc (`libamdhip64.so`, `libhiprtc.so`). Experimental: see [docs/HIP.md](HIP.md). |
+| CUDA | An NVIDIA driver with the CUDA NVRTC library. Pascal (sm_61), Volta (sm_70), Turing (sm_75) and Ampere or newer (sm_80+). |
+| Vulkan | A Vulkan 1.3 driver with int8/16/64 and subgroup size 32 or a fixed 64. shaderFloat64 is used where present; without it (Intel Arc) the FP64-free kernel variants run, see [docs/INTEL_ARC.md](docs/INTEL_ARC.md). |
+| HIP | A ROCm runtime with hiprtc (`libamdhip64.so`, `libhiprtc.so`). Experimental: see [docs/HIP.md](docs/HIP.md). |
 
 - The first CUDA run compiles the kernels (~15 s) and caches them. HIP compiles for the card's `gfx` target on first
   use.
-- CUDA 13 dropped Volta, so a V100 needs the 12.x toolkit. Pascal and older cards use Vulkan.
+- CUDA 13 dropped Pascal and Volta, so a P40 or a V100 needs the 12.x toolkit. Maxwell and older cards use Vulkan.
 - NVRTC is found by name: `libnvrtc.so`, or `nvrtc64_130_0.dll` or `nvrtc64_120_0.dll` on Windows (on `PATH` or
   under `%CUDA_PATH%\bin`). `STRATA_NVRTC` names another file. Without NVRTC the run falls back to Vulkan.
 - A Vulkan driver without one of the features is refused at start, with the list of what it lacks.
 - A user runs Inkling 2 Mini on an Intel Arc B580 with Vulkan.
 
-Every GPU tried so far is in [docs/SUPPORTED_GPUS.md](SUPPORTED_GPUS.md).
+Every GPU tried so far is in [docs/SUPPORTED_GPUS.md](docs/SUPPORTED_GPUS.md).
 
 ### Uninstall
 
@@ -139,17 +139,17 @@ usable GPU, use `--fast-cpu`. DeepSeek, GLM, Hy4 and Inkling 2 open the GPU by t
 
 ## Docs
 
-- [USAGE.md](USAGE.md): every command and flag, the chat page, the server API, prompt caching, several GPUs.
-- [MODELS.md](MODELS.md): supported models and GGUF types, and the notes for each model.
-- [HOSTING.md](HOSTING.md): running a server for other people.
-- [RPC.md](RPC.md): running the first layers on a GPU in another machine.
-- [CALIBRATION.md](CALIBRATION.md): `rustingstrata calibrate` and the file it writes.
-- [BENCHMARKS.md](BENCHMARKS.md): every model against llama.cpp. Older runs are in the
-  [benchmark history](README.md#benchmark-history).
-- [SUPPORTED_GPUS.md](SUPPORTED_GPUS.md), [AMD.md](AMD.md), [HIP.md](HIP.md): the GPUs tried so far,
+- [USAGE.md](docs/USAGE.md): every command and flag, the chat page, the server API, prompt caching, several GPUs.
+- [MODELS.md](docs/MODELS.md): supported models and GGUF types, and the notes for each model.
+- [HOSTING.md](docs/HOSTING.md): running a server for other people.
+- [RPC.md](docs/RPC.md): running the first layers on a GPU in another machine.
+- [CALIBRATION.md](docs/CALIBRATION.md): `rustingstrata calibrate` and the file it writes.
+- [BENCHMARKS.md](docs/BENCHMARKS.md): every model against llama.cpp. Older runs are in the
+  [benchmark history](docs/README.md#benchmark-history).
+- [SUPPORTED_GPUS.md](docs/SUPPORTED_GPUS.md), [AMD.md](docs/AMD.md), [HIP.md](docs/HIP.md): the GPUs tried so far,
   AMD notes, the HIP backend.
-- [VISION.md](VISION.md): image input. [LORA.md](LORA.md): LoRA adapters.
-- [ROADMAP.md](../ROADMAP.md): what is planned. Ideas from users are welcome.
+- [VISION.md](docs/VISION.md): image input. [LORA.md](docs/LORA.md): LoRA adapters.
+- [ROADMAP.md](ROADMAP.md): what is planned. Ideas from users are welcome.
 
 ## Development
 
@@ -166,6 +166,6 @@ and the GPU forward in `src/gpu_model.rs`. The GPU backends are `src/cuda/`, `sr
 
 ## License
 
-RustingStrata is released under the [RustingStrata License 1.0](../LICENSE.md). You may use, modify and distribute it,
+RustingStrata is released under the [RustingStrata License 1.0](LICENSE.md). You may use, modify and distribute it,
 including for commercial services, as long as you keep the license and credit Vasyl Trefilov as the original author.
 You may not sell RustingStrata itself.

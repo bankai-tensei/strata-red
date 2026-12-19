@@ -6,6 +6,25 @@ typedef unsigned short u16;
 typedef unsigned int u32;
 typedef unsigned long long u64;
 
+#define TURBO(MODE) ((MODE) >= 4 && (MODE) < 7)
+
+// Pascal (sm_60 to sm_62): no tensor cores, no `__nanosleep`, and 48 KB of shared memory a block. 1 in `#if` and
+// in code alike (the `defined` form only works in a `#if`).
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 600 && __CUDA_ARCH__ < 700
+#define STRATA_PASCAL 1
+#else
+#define STRATA_PASCAL 0
+#endif
+// The mailbox waits sleep on the clock there; Volta and later have the instruction.
+#if STRATA_PASCAL
+__device__ __forceinline__ void strata_nanosleep(unsigned int ns) {
+    long long t0 = clock64(), d = ns + ns / 2;  // cycles; Pascal clocks at 1.5 GHz or less, so the wait is at least ns
+    while (clock64() - t0 < d) {}
+}
+#else
+__device__ __forceinline__ void strata_nanosleep(unsigned int ns) { __nanosleep(ns); }
+#endif
+
 #if STRATA_HIP
 // AMD: the ISA converts f16 in one instruction, the compiler emits it for these.
 __device__ __forceinline__ float h2f(u16 h) { return (float)*(const _Float16*)&h; }
@@ -1680,11 +1699,11 @@ __device__ __forceinline__ void mma16816(float* c, u32 a0, u32 a1, u32 a2, u32 a
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 #endif
 }
-#if __CUDA_ARCH__ < 800 && !STRATA_HIP
+#if __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 800 && !STRATA_HIP
 // D[8,8] += A[8,4] * B[4,8] with the four independent computations of mma.m8n8k4 (Volta, SASS HMMA.884) selected
 // by g & 3. PTX ISA 8.5 §9.7.13.4.1: lane l = 4*g + t owns A row t + 4*(g >= 4) at k 0..3 and D elements by the
 // column/row formulas implemented in gemm_q's sm_70 path. mma.m16n8k16 is sm_80+, so this helper only exists for
-// the pre-Volta/Volta build: the guard keeps the sm_80+ preprocessed source byte-identical.
+// the Volta build: the guard keeps the sm_80+ preprocessed source byte-identical and omits mma on sm_61.
 __device__ __forceinline__ void mma884(float* d, u32 a0, u32 a1, u32 b0, u32 b1) {
     asm volatile("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
                  "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};"
@@ -1693,7 +1712,7 @@ __device__ __forceinline__ void mma884(float* d, u32 a0, u32 a1, u32 b0, u32 b1)
 }
 #endif
 __device__ __forceinline__ u32 h2pack(float a, float b) { return (u32)f2h(a) | ((u32)f2h(b) << 16); }
-#if !STRATA_HIP
+#if !STRATA_HIP && !STRATA_PASCAL
 __device__ __forceinline__ u32 fma_f16x2(u32 a, u32 b, u32 c) {
     u32 r;
     asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c));
@@ -4426,7 +4445,7 @@ extern "C" __global__ void ink_ffn_sum_mb(float* acc, const float* d, const floa
         if (m) {
             unsigned int spins = 0;
             while (((volatile const unsigned int*)mb)[16] != seq) {
-                __nanosleep(100);
+                strata_nanosleep(100);
                 if (++spins == (1u << 27)) __trap();  // ~15 s: CPU worker gone
             }
             __threadfence_system();
@@ -4775,6 +4794,20 @@ extern "C" __global__ void hc_silu(float* x, float sc, int n) {
     if (i < n) x[i] = silu(x[i] * sc);
 }
 
+// Fold hc_mix and the scatter into one launch per target layer. The gate is constant across tokens.
+extern "C" __global__ void dflash_capture(const float* x, float* dst, const float* gate, int n, int hc, int nt, int layers) {
+    size_t j = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= (size_t)nt * n) return;
+    size_t t = j / n, i = j % n;
+    float s = 0.0f;
+    if (hc == 0) s = x[j];
+    else for (int c = 0; c < hc; c++) {
+        size_t k = (size_t)c * n + i;
+        s += x[t * hc * n + k] * sigmoid(gate[k]) / (float)hc;
+    }
+    dst[t * layers * n + i] = s;
+}
+
 // grid.y = tokens: out[t][i] = sum over streams c of xn[t][c n + i] * sigmoid(g[t][c n + i]) / hc (or mHC branch when hc & 0x100).
 extern "C" __global__ void hc_mix(const float* xn, const float* g, float* out, int n, int hc) {
     int i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
@@ -5059,7 +5092,7 @@ extern "C" __global__ void ple_conv(float* r, const float* gated, const float* n
 // Forward declarations so the mode-dispatched templates below parse even when neither side is turbo.
 template<int B> __device__ __forceinline__ int tq_nearest(float v);
 template<int B> __device__ __forceinline__ float tq_centroid(int q);
-#if K_MODE >= 4 || V_MODE >= 4
+#if TURBO(K_MODE) || TURBO(V_MODE)
 template<int BITS> __device__ __forceinline__ void kv_put_tq(u16* c, size_t e, int hd, float x, float norm, bool active = true);
 #ifndef TQ_KBITS
 #define TQ_KBITS 4
@@ -5232,6 +5265,29 @@ __device__ __forceinline__ void kv_put(u16* c, size_t e, int hd, float x) {
         char* r = (char*)c + e / hd * (hd + hd / 16);
         r[w] = (signed char)(d == 0.0f ? 0.0f : roundf(x / d));
         if ((w & 31) == 0) *(u16*)(r + hd + 2 * (w / 32)) = f2h(d);
+    } else if constexpr (M == 7) {
+        // The 32 lanes of the warp hold one Q5_0 block of 32 values: f16 d @0, u32 qh @2 (the high bit of each code,
+        // one bit per element position), 16 low-nibble bytes @6. Element j is the lo nibble of byte j and its
+        // hi nibble carries element j + 16; value = (code - 16) * d. hd a multiple of 32.
+        float mx = warp_max(fabsf(x));
+        float d = mx / 16.0f;   // signed range [-16d, +15d]
+        int q = (int)roundf(d == 0.0f ? 16.0f : x / d + 16.0f);
+        q = q < 0 ? 0 : (q > 31 ? 31 : q);
+        unsigned low4 = (unsigned)(q & 15u), hbit = (unsigned)((q >> 4) & 1u);
+        // Elements j and j + 16 share byte j: lanes l and l ^ 16 exchange their codes.
+        unsigned their_low4 = __shfl_xor_sync(0xffffffffu, low4, 16);
+        int w = e % hd;
+        int bp = w & 31;   // block position == lane index (hd a multiple of 32)
+        unsigned char* r = (unsigned char*)c + e / hd * ((hd / 32) * 22) + (w >> 5) * 22;
+        if (bp < 16) r[6 + bp] = (unsigned char)(low4 | (their_low4 << 4));
+        unsigned qh = __ballot_sync(0xffffffffu, hbit);
+        if ((w & 31) == 0) {
+            *(u16*)r = f2h(d);
+            r[2] = (unsigned char)(qh & 0xffu);
+            r[3] = (unsigned char)((qh >> 8) & 0xffu);
+            r[4] = (unsigned char)((qh >> 16) & 0xffu);
+            r[5] = (unsigned char)(qh >> 24);
+        }
     } else {
         c[e] = f2h(x);
     }
@@ -5240,8 +5296,8 @@ __device__ __forceinline__ void kv_put(u16* c, size_t e, int hd, float x) {
 // Single store entry for both halves: `norm` is each group's L2 norm under turbo modes, ignored otherwise.
 template <int M, int BITS>
 __device__ __forceinline__ void kv_store_one(u16* c, size_t e, int hd, float x, float norm) {
-#if K_MODE >= 4 || V_MODE >= 4
-    if constexpr (M >= 4) kv_put_tq<BITS>(c, e, hd, x, norm);
+#if (TURBO(K_MODE) || TURBO(V_MODE))
+    if constexpr (TURBO(M)) kv_put_tq<BITS>(c, e, hd, x, norm);
     else kv_put<M, BITS>(c, e, hd, x);
 #else
     kv_put<M, BITS>(c, e, hd, x);
@@ -5263,7 +5319,7 @@ extern "C" __global__ void kv_store(const float* k, const float* v, u16* kc, u16
 // Defined for every mode combination so the eager kernel loader always finds the symbol.
 extern "C" __global__ void __launch_bounds__(128) kv_store_turbo(const float* k, const float* v, u16* kc, u16* vc,
                                                                   int n, int total, const int* step, int hd) {
-#if K_MODE >= 4 || V_MODE >= 4
+#if TURBO(K_MODE) || TURBO(V_MODE)
     __shared__ float kq[128], vq[128];
     int t = threadIdx.x;
     size_t e = (size_t)blockIdx.x * 128 + t;
@@ -5271,24 +5327,24 @@ extern "C" __global__ void __launch_bounds__(128) kv_store_turbo(const float* k,
     kq[t] = kv; vq[t] = vv;
     __syncthreads();
     float sk = 1.0f, sv = 1.0f;
-    if constexpr (K_MODE >= 4) sk = sqrtf(block_sum(kq[t] * kq[t]));
-    if constexpr (V_MODE >= 4) sv = sqrtf(block_sum(vq[t] * vq[t]));
-    if constexpr (K_MODE >= 4 || V_MODE >= 4) {
+    if constexpr (TURBO(K_MODE)) sk = sqrtf(block_sum(kq[t] * kq[t]));
+    if constexpr (TURBO(V_MODE)) sv = sqrtf(block_sum(vq[t] * vq[t]));
+    if constexpr (TURBO(K_MODE) || TURBO(V_MODE)) {
         if (t < 32) {
             float4 a = make_float4(kq[4*t], kq[4*t+1], kq[4*t+2], kq[4*t+3]);
             float4 b = make_float4(vq[4*t], vq[4*t+1], vq[4*t+2], vq[4*t+3]);
-            if constexpr (K_MODE >= 4) tq_wht4(a, t, false);
-            if constexpr (V_MODE >= 4) tq_wht4(b, t, false);
+            if constexpr TURBO(K_MODE) tq_wht4(a, t, false);
+            if constexpr TURBO(V_MODE) tq_wht4(b, t, false);
             kq[4*t]=a.x; kq[4*t+1]=a.y; kq[4*t+2]=a.z; kq[4*t+3]=a.w;
             vq[4*t]=b.x; vq[4*t+1]=b.y; vq[4*t+2]=b.z; vq[4*t+3]=b.w;
         }
         __syncthreads();
     }
     size_t off = (size_t)step[0] * n + e;
-    if constexpr (K_MODE >= 4) kv_put_tq<TQ_KBITS>(kc, off, hd, kq[t], sk);
+    if constexpr (TURBO(K_MODE)) kv_put_tq<TQ_KBITS>(kc, off, hd, kq[t], sk);
     else kv_store_one<K_MODE, TQ_KBITS>(kc, off, hd, kv, sk);
     __syncthreads();
-    if constexpr (V_MODE >= 4) kv_put_tq<TQ_VBITS>(vc, off, hd, vq[t], sv);
+    if constexpr (TURBO(V_MODE)) kv_put_tq<TQ_VBITS>(vc, off, hd, vq[t], sv);
     else kv_store_one<V_MODE, TQ_VBITS>(vc, off, hd, vv, sv);
 #endif
 }
@@ -5347,7 +5403,7 @@ extern "C" __global__ void rms_norm_rope(const float* x, int x_stride, const flo
     if (kvt) { kc = (u16*)kvt[2 * tok]; vc = (u16*)kvt[2 * tok + 1]; }
     const float* vr = v + (size_t)b * n;
     size_t e = ((size_t)pos * per + b % per) * n;
-#if K_MODE >= 4 || V_MODE >= 4
+#if TURBO(K_MODE) || TURBO(V_MODE)
     // The general-engine attention kernels rotate Q with the same WHT, so the cached K/V must be rotated too.
     // Stage one head in shared memory, rotate each 128-value group with one warp, then quantize with a norm
     // per group. All 256 threads take part in the reductions: at n = 128 the upper half wraps onto the same
@@ -5358,12 +5414,12 @@ extern "C" __global__ void rms_norm_rope(const float* x, int x_stride, const flo
     if (threadIdx.x < 32) {
         for (int gi = 0; gi < n / 128; gi++) {
             int base = gi * 128 + 4 * threadIdx.x;
-            if constexpr (K_MODE >= 4) {
+            if constexpr (TURBO(K_MODE)) {
                 float4 q = make_float4(tqk[base], tqk[base + 1], tqk[base + 2], tqk[base + 3]);
                 tq_wht4(q, threadIdx.x, false);
                 tqk[base] = q.x; tqk[base + 1] = q.y; tqk[base + 2] = q.z; tqk[base + 3] = q.w;
             }
-            if constexpr (V_MODE >= 4) {
+            if constexpr (TURBO(V_MODE)) {
                 float4 q = make_float4(tqv[base], tqv[base + 1], tqv[base + 2], tqv[base + 3]);
                 tq_wht4(q, threadIdx.x, false);
                 tqv[base] = q.x; tqv[base + 1] = q.y; tqv[base + 2] = q.z; tqv[base + 3] = q.w;
@@ -5379,8 +5435,8 @@ extern "C" __global__ void rms_norm_rope(const float* x, int x_stride, const flo
             int g = j >> 7;
             float xk = tqk[j], xv = tqv[j];
             float nk = 1.0f, nv = 1.0f;
-            if constexpr (K_MODE >= 4) nk = sqrtf(tq_group_sum(xk * xk, g));
-            if constexpr (V_MODE >= 4) nv = sqrtf(tq_group_sum(xv * xv, g));
+            if constexpr (TURBO(K_MODE)) nk = sqrtf(tq_group_sum(xk * xk, g));
+            if constexpr (TURBO(V_MODE)) nv = sqrtf(tq_group_sum(xv * xv, g));
             kv_store_one<K_MODE, TQ_KBITS>(kc, e + j, n, xk, nk);
             kv_store_one<V_MODE, TQ_VBITS>(vc, e + j, n, xv, nv);
         }
@@ -5410,7 +5466,25 @@ template <int PER> __device__ __forceinline__ void ldh_raw(const u16* p, unsigne
 }
 // PER consecutive cache values from value offset off (off a multiple of PER, PER <= 32) as f16 words, like ldh_raw.
 template <int M, int PER, int BITS = TQ_KBITS> __device__ __forceinline__ void ldkv(const u16* c, size_t off, int hd, unsigned* o) {
-    if constexpr (M >= 4) {
+    if constexpr (M == 7) {
+        // Q5_0 block of 32 values: f16 d @blk * 22 + 0, LE u32 qh @+2 (high bit per element position), byte j at
+        // +6 holds element j in its lo nibble and element j + 16 in its hi nibble. hd a multiple of 32.
+        int w = off % hd;
+        const unsigned char* r = (const unsigned char*)c + off / hd * ((hd / 32) * 22);
+        for (int i = 0; i < PER / 2; i++) {
+            auto elem = [&](int p) -> float {
+                int bp = p & 31, j = bp & 15;
+                const unsigned char* rb = r + (p >> 5) * 22;
+                float d = h2f(*(const u16*)rb);
+                unsigned qhw = (unsigned)rb[2] | ((unsigned)rb[3] << 8) | ((unsigned)rb[4] << 16) | ((unsigned)rb[5] << 24);
+                int bb = rb[6 + j], clow = bp < 16 ? (bb & 0x0f) : ((bb >> 4) & 0x0f);
+                int code = clow | (((qhw >> bp) & 1u) << 4);
+                return (float)(code - 16) * d;
+            };
+            int p = w + 2 * i;
+            o[i] = (unsigned)f2h(elem(p)) | ((unsigned)f2h(elem(p + 1)) << 16);
+        }
+    } else if constexpr (TURBO(M)) {
         // Dequantize to the rotated domain; Q is rotated in attention, so no inverse here.
         int we = off % hd;
         if constexpr (BITS == 3) {
@@ -5537,7 +5611,17 @@ __device__ __forceinline__ float rh(float x) { return h2f(f2h(x)); }
 
 // Scalar KV element load matching GLSL ldkv(): value w (0 <= w < hd) of cache row `row`, hd values a row.
 template <int M, int BITS = TQ_KBITS> __device__ __forceinline__ float ldkv1_at(const u16* c, size_t row, unsigned w, int hd) {
-    if constexpr (M >= 4) {
+    if constexpr (M == 7) {
+        // Q5_0: value (code - 16) * d with code = low-nibble of the byte holding this element + its high bit from u32 qh.
+        const unsigned char* r = (const unsigned char*)c + row * ((hd / 32) * 22);
+        int bp = w & 31, j = bp & 15;
+        const unsigned char* rb = r + (w >> 5) * 22;
+        float d = h2f(*(const u16*)rb);
+        unsigned qhw = (unsigned)rb[2] | ((unsigned)rb[3] << 8) | ((unsigned)rb[4] << 16) | ((unsigned)rb[5] << 24);
+        int bb = rb[6 + j], clow = bp < 16 ? (bb & 0x0f) : ((bb >> 4) & 0x0f);
+        int code = clow | (((qhw >> bp) & 1u) << 4);
+        return rh((float)(code - 16) * d);
+    } else if constexpr (TURBO(M)) {
         if constexpr (BITS == 3) {
             const unsigned char* r = (const unsigned char*)c + row * (3 * hd / 8 + 2 * ((hd + 127) / 128));
             float norm = h2f(*(const u16*)(r + 3 * hd / 8 + 2 * (w >> 7)));
@@ -5580,7 +5664,7 @@ template <int M, int BITS = TQ_KBITS> __device__ __forceinline__ float ldkv1(con
 }
 
 // One block of 128 per (row, tok) of w values (w at most 128, w % 32 == 0 when a side is quantized and dst != 0).
-#if K_MODE >= 4 || V_MODE >= 4
+#if TURBO(K_MODE) || TURBO(V_MODE)
 template <int BITS> __device__ __forceinline__ void ink_tq_store(u16* dst, size_t dat, int t, int w, float v, float* tq, float norm, bool active) {
     tq[t] = v;
     __syncthreads();
@@ -5602,7 +5686,7 @@ template <int BITS> __device__ __forceinline__ void ink_tq_store(u16* dst, size_
 #endif
 extern "C" __global__ void ink_clip(float* x, const float* scale, int w, float thr, float eps, float mul, u16* dst,
                                      int dst_at0, int dst_ring, int pos0, float log_alpha, float log_floor, const int* pos_ptr) {
-#if K_MODE >= 4 || V_MODE >= 4
+#if TURBO(K_MODE) || TURBO(V_MODE)
     __shared__ float tq[128];
 #endif
     int t = threadIdx.x, row = blockIdx.x, tok = blockIdx.y, rows = gridDim.x;
@@ -5623,13 +5707,13 @@ extern "C" __global__ void ink_clip(float* x, const float* scale, int w, float t
         // thr > 0 selects the K clip, otherwise the V clip; each half has its own cache mode.
         // Turbo lanes past w still join the group reduction (it has block barriers) but write nothing.
         if (thr > 0.f) {
-#if K_MODE >= 4
+#if TURBO(K_MODE)
             ink_tq_store<TQ_KBITS>(dst, dat, t, w, v, tq, sqrtf(ss) * f, active);
 #else
             if (active) kv_store_one<K_MODE, TQ_KBITS>(dst, dat, w, v, 1.0f);
 #endif
         } else {
-#if V_MODE >= 4
+#if TURBO(V_MODE)
             ink_tq_store<TQ_VBITS>(dst, dat, t, w, v, tq, sqrtf(ss) * f, active);
 #else
             if (active) kv_store_one<V_MODE, TQ_VBITS>(dst, dat, w, v, 1.0f);
@@ -5653,7 +5737,7 @@ __device__ __forceinline__ void ink_attn_scalar(const float* q, const float* r, 
     int i0 = blockIdx.y * 64, n = i0 < rows ? min(64, rows - i0) : 0;
     if (t < hd) qs[t] = q[h * hd + t];
     __syncthreads();
-#if K_MODE >= 4
+#if TURBO(K_MODE)
     // Rotate Q into the KV domain; the scores below are <R q, R k> = <q, k>.
     for (int g = 0; g < hd / 128; g++) {
         int base = g * 128 + 4 * t;
@@ -5691,7 +5775,7 @@ __device__ __forceinline__ void ink_attn_scalar(const float* q, const float* r, 
     acc[t] = a;
     __syncthreads();
     float* o = sc + ((size_t)h * gridDim.y + blockIdx.y) * (hd + 2);
-#if V_MODE >= 4
+#if TURBO(V_MODE)
     if (t < hd) {
         float s = 0.f;
         for (int p = 0; p < parts; p++) s += acc[p * hd + t];
@@ -6134,6 +6218,95 @@ extern "C" __global__ void __launch_bounds__(128) ink_attn_128_q4(const float*, 
         const u16*, const float*, float*, int, int, int, int, int, int, int, const int*) { __trap(); }
 #endif
 
+#if K_MODE == 7 && V_MODE == 7
+// ink_attn_128 on a q5 cache (Q5_0 blocks of 32, the layout ldkv1_at reads: an f16 scale d, a u32 qh of high bits,
+// then 16 nibble bytes with element j in the lo nibble and j + 16 in the hi), whose row of 128 values is 88 bytes.
+// The block stages its 128 key rows in shared memory with the same coalesced 8-byte loads as ink_attn_128_q4; a lane
+// scores key 32w + i and reads V 4 values at a time, one key at a time. Every value is the f16 ldkv1_at gives
+// ((code - 16) times d): the output differs from ink_attn's only by the order of the sums.
+extern "C" __global__ void __launch_bounds__(128) ink_attn_128_q5(const float* q, const float* r, const float* sink,
+        const u16* k, const u16* v, const float* bias, float* sc, int rows, int at, int ring, int nkv, int hd,
+        int nr, int ext, const int* pos_ptr) {
+    constexpr int HD = 128, RB = (HD / 32) * 22;
+    __shared__ __align__(16) float qs[HD], rs[32], lg[128], ac[4][HD];
+    __shared__ __align__(8) unsigned char ks[128 * RB];
+    int h = blockIdx.x, kh = h / (gridDim.x / nkv);
+    int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    if (pos_ptr) { int pos = *pos_ptr; rows = min(pos + 1, ring); at = pos % ring; }
+    int i0 = blockIdx.y * 128, n = i0 < rows ? min(128, rows - i0) : 0;
+    float* o = sc + ((size_t)h * gridDim.y + blockIdx.y) * (HD + 2);
+    if (n == 0) {  // a chunk past the keys: a neutral partial for the merge (exp(-3e38) is 0)
+        if (tid < HD) o[2 + tid] = 0.f;
+        if (tid == 0) { o[0] = -3.0e38f; o[1] = 0.f; }
+        return;
+    }
+    if (tid < HD) qs[tid] = q[h * HD + tid] * rsqrtf((float)HD);
+    if (tid < nr) rs[tid] = r[h * nr + tid];
+    // Row kh of key i0 in each cache, and the bytes from one key to the next.
+    const unsigned char* kb = (const unsigned char*)k + ((size_t)i0 * nkv + kh) * RB;
+    const unsigned char* vb = (const unsigned char*)v + ((size_t)i0 * nkv + kh) * RB;
+    size_t step = (size_t)nkv * RB;
+    for (int i = tid; i < 128 * (RB / 8); i += 128) {
+        int row = i / (RB / 8), part = i % (RB / 8);
+        unsigned long long x = 0;
+        if (row < n) x = *(const unsigned long long*)(kb + (size_t)row * step + part * 8);
+        *(unsigned long long*)(ks + row * RB + part * 8) = x;
+    }
+    __syncthreads();
+    int i = i0 + tid;
+    float l = -3.0e38f;
+    if (tid < n) {
+        const unsigned char* kr = ks + tid * RB;
+        float d = 0.f;
+        for (int g = 0; g < HD / 32; g++) {
+            const unsigned char* rb = kr + 22 * g;
+            float s = h2f(*(const u16*)rb);
+            unsigned qhw = (unsigned)rb[2] | ((unsigned)rb[3] << 8) | ((unsigned)rb[4] << 16) | ((unsigned)rb[5] << 24);
+            for (int j = 0; j < 16; j++) {
+                unsigned bb = rb[6 + j];
+                int code0 = (bb & 15u) | (int)(((qhw >> j) & 1u) << 4);
+                int code1 = (bb >> 4) | (int)(((qhw >> (j + 16)) & 1u) << 4);
+                d += qs[32 * g + j] * rh((float)(code0 - 16) * s);
+                d += qs[32 * g + 16 + j] * rh((float)(code1 - 16) * s);
+            }
+        }
+        int dist = at - i; if (dist < 0) dist += rows;
+        if (dist < ext) for (int c = 0; c < nr; c++) d += rs[c] * bias[(size_t)dist * nr + c];
+        l = d - sink[h];
+    }
+    float mx = block_max(l);
+    float p = tid < n ? expf(l - mx) : 0.f;
+    lg[tid] = p;
+    float z = block_sum(p);
+    __syncthreads();
+    float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+    for (int j = warp; j < n; j += 4) {
+        float pj = lg[j];
+        const unsigned char* rb = vb + (size_t)j * step + 22 * (lane >> 3);
+        float s = h2f(*(const u16*)rb);
+        unsigned qhw = (unsigned)rb[2] | ((unsigned)rb[3] << 8) | ((unsigned)rb[4] << 16) | ((unsigned)rb[5] << 24);
+        int bp = (lane & 7) * 4;
+        // The lane's four values at 4 * lane: each takes its nibble (lo below 16, hi at or above) and its high bit
+        // from qh, all inside the 32-value block at lane >> 3.
+        auto deq = [&](int e) -> float {
+            int w = bp + e, j = w & 15;
+            unsigned bb = rb[6 + j];
+            int code = (w < 16 ? (bb & 15) : (bb >> 4)) | (int)(((qhw >> w) & 1u) << 4);
+            return rh((float)(code - 16) * s);
+        };
+        a0 += pj * deq(0); a1 += pj * deq(1); a2 += pj * deq(2); a3 += pj * deq(3);
+    }
+    *(float4*)&ac[warp][4 * lane] = make_float4(a0, a1, a2, a3);
+    __syncthreads();
+    if (tid < HD) o[2 + tid] = ac[0][tid] + ac[1][tid] + ac[2][tid] + ac[3][tid];
+    if (tid == 0) { o[0] = mx; o[1] = z; }
+}
+#else
+// Another cache format keeps its kernel: this entry point is never selected (see ink_attn_pick in cuda/mod.rs).
+extern "C" __global__ void __launch_bounds__(128) ink_attn_128_q5(const float*, const float*, const float*, const u16*,
+        const u16*, const float*, float*, int, int, int, int, int, int, int, const int*) { __trap(); }
+#endif
+
 // The merge sums the chunk partials of one head, in the per-thread chunk order CUDA's greedy outputs are pinned
 // to. It is the default on all backends, CUDA's and HIP's old-kernel paths alike; HIP runs the scan warp-strided
 // in ink_attn_merge_ws below only with STRATA_DS_ATTN_G3=1.
@@ -6205,13 +6378,13 @@ __device__ void ink_attn_prefill_t(const float* q, const float* r, const float* 
     // The legacy cache uses main's strided lane + 32*j layout for every head size. Only a TurboQuant half uses the
     // contiguous four-dims-per-lane layout its WHT sign diagonals are defined on (one group per 128 dims).
     // K and V are indexed independently so a mixed cache keeps the f16 half bit-identical to main.
-#if K_MODE >= 4
+#if TURBO(K_MODE)
     // A 64-wide WHT group gives each lane two dims; a 128-wide group gives it four.
     auto kidx = [&](int j) { if constexpr (PER == 2) return 2 * lane + (j & 1); else return (j >> 2) * 128 + 4 * lane + (j & 3); };
 #else
     auto kidx = [&](int j) { return lane + 32 * j; };
 #endif
-#if V_MODE >= 4
+#if TURBO(V_MODE)
     auto vidx = [&](int j) { if constexpr (PER == 2) return 2 * lane + (j & 1); else return (j >> 2) * 128 + 4 * lane + (j & 3); };
 #else
     auto vidx = [&](int j) { return lane + 32 * j; };
@@ -6220,7 +6393,7 @@ __device__ void ink_attn_prefill_t(const float* q, const float* r, const float* 
         qv[j] = q[((size_t)t * nh + h) * HD + kidx(j)] * scale;
         acc[j] = 0.f;
     }
-#if K_MODE >= 4
+#if TURBO(K_MODE)
     for (int g = 0; g < PER / 4; g++) {
         float4 v = {qv[4*g], qv[4*g+1], qv[4*g+2], qv[4*g+3]};
         tq_wht4(v, lane, false);
@@ -6262,7 +6435,7 @@ __device__ void ink_attn_prefill_t(const float* q, const float* r, const float* 
     float inv = 1.f / l;
     float ov[PER];
     for (int j = 0; j < PER; j++) ov[j] = acc[j] * inv;
-#if V_MODE >= 4
+#if TURBO(V_MODE)
     for (int g = 0; g < PER / 4; g++) {
         float4 v = {ov[4*g], ov[4*g+1], ov[4*g+2], ov[4*g+3]};
         tq_wht4(v, lane, true);
@@ -7050,7 +7223,7 @@ __device__ void attn_decode_t(const float* q, const u16* kc, const u16* vc, floa
     __shared__ float ss[G][C], sc[G], sm[G], sl[G];
     int h0 = bx * G, g = h0 / (nh / nkv), w = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
     for (int i = threadIdx.x; i < G * hd; i += blockDim.x) sq[i] = q[h0 * hd + i];
-#if K_MODE >= 4
+#if TURBO(K_MODE)
     __syncthreads();
     if (w == 0) {
         for (int i = 0; i < G; i++) {
@@ -7256,7 +7429,7 @@ extern "C" __global__ void attn_merge(const float* part, const float* qg, float*
     if (step[0] + 1 < gq_min) ns = ns1;  // attn_decode ran, not attn_decode_gqa
     const float* pp = part + (size_t)h * ns * (hd + 2);
     __shared__ float ws[256];  // split max, then split weight (ns <= blockDim.x <= 256)
-#if V_MODE >= 4
+#if TURBO(V_MODE)
     __shared__ float ro[512];  // ungated attention output in the rotated domain (hd <= 512)
 #endif
     if (threadIdx.x < ns) ws[threadIdx.x] = pp[threadIdx.x * (hd + 2) + hd];
@@ -7273,7 +7446,7 @@ extern "C" __global__ void attn_merge(const float* part, const float* qg, float*
         float o = 0.0f;
         for (int s = 0; s < ns; s++) o += pp[s * (hd + 2) + d] * ws[s];
         o = o / L;
-#if V_MODE >= 4
+#if TURBO(V_MODE)
         ro[d] = o;  // keep the ungated value: inverse WHT must run before the Q gate
 #else
         // Match main exactly: apply the Q gate before both the output write and the int8 copy.
@@ -7287,7 +7460,7 @@ extern "C" __global__ void attn_merge(const float* part, const float* qg, float*
         }
 #endif
     }
-#if V_MODE >= 4
+#if TURBO(V_MODE)
     __syncthreads();
     for (int g = 0; g < hd / 128; g++) {
         int base = g * 128 + 4 * threadIdx.x;
@@ -7576,7 +7749,7 @@ extern "C" __global__ void moe_combine(float* x, const float* ye, const float* w
         if (m) {
             unsigned int spins = 0;
             while (((volatile const unsigned int*)mb)[16] != seq) {
-                __nanosleep(100);
+                strata_nanosleep(100);
                 if (++spins == (1u << 27)) __trap();  // ~15 s: CPU worker gone
             }
             __threadfence_system();
@@ -7857,12 +8030,20 @@ extern "C" __global__ void blas_scatter_d(const u16* c, float* y, int y_stride, 
 #define FA_BK_DEFAULT FA_BK
 // Turing's 64 KB shared memory cannot hold the HD = 256 tile at 32 keys either: 16 fit (the kernel keeps the same
 // 64 queries a block and four warps). The HIP build has the same 64 KB a workgroup, and its score staging tile comes
-// on top of the qs/ks/vs/ps sizes, so it takes the same 16-key tile.
-#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750 && __CUDA_ARCH__ < 800) || STRATA_HIP
+// on top of the qs/ks/vs/ps sizes, so it takes the same 16-key tile. Pascal's 48 KB shared memory fits HD = 256 at
+// 32 queries (two warps, 64 threads) and 16 keys (35,328 B dynamic, 128 B static; +2,048 B for TurboQuant V_MODE >= 4).
+// --llama-numerics (LLAMA_Q8) uses attn_prefill_llama (128 threads, >48 KB at HD = 256) and keeps the 64/128 geometry.
+#if STRATA_PASCAL && !STRATA_HIP && !LLAMA_Q8
+#define FA_BQ_FOR(HD) ((HD) == 256 ? 32 : FA_BQ)
+#define FA_BK_FOR(HD) ((HD) == 256 ? 16 : FA_BK_DEFAULT)
+#elif (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750 && __CUDA_ARCH__ < 800) || STRATA_HIP
+#define FA_BQ_FOR(HD) FA_BQ
 #define FA_BK_FOR(HD) ((HD) == 256 ? 16 : FA_BK_DEFAULT)
 #else
+#define FA_BQ_FOR(HD) FA_BQ
 #define FA_BK_FOR(HD) FA_BK_DEFAULT
 #endif
+#define FA_THREADS_FOR(HD) ((FA_BQ_FOR(HD) / 16) * 32)
 #ifndef FA_BK
 #define FA_BK 32
 #endif
@@ -7877,13 +8058,16 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
                                                const int* step, int T, int nh, int nkv, float scale, const unsigned* qm, int mw,
                                                const float* sink, int win, int ts) {
     constexpr int PQ = HD + 8;
+    constexpr int FA_BQL = FA_BQ_FOR(HD);
     constexpr int FA_BKL = FA_BK_FOR(HD);
-#if V_MODE >= 4
+    constexpr int FA_WARPS = FA_BQL / 16;
+    constexpr int FA_THREADS = FA_WARPS * 32;
+#if TURBO(V_MODE)
     // query half x warp x 128 dims: one WHT group per warp, reused across its eight rows.
-    __shared__ float tro[2][4][128];
+    __shared__ float tro[2][FA_WARPS][128];
 #endif
     extern __shared__ __align__(16) u16 fa_sm[];
-    u16 *qs = fa_sm, *ks = qs + FA_BQ * PQ, *vs = ks + FA_BKL * PQ;
+    u16 *qs = fa_sm, *ks = qs + FA_BQL * PQ, *vs = ks + FA_BKL * PQ;
 #if __CUDA_ARCH__ < 800 && GEMM_TC
     // Volta only: warp-private P tile for the PV A fragments (see the staging in the PV step below). Appended after
     // `vs` so the qs/ks/vs offsets above do not move; FA_BQ * (FA_BKL + 8) halves = 5120 B.
@@ -7895,24 +8079,24 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
     // sit after `vs` so the qs/ks/vs offsets do not move; `hip::Gpu::attn_prefill_m` adds the f32 tile to the block's
     // dynamic shared memory (FA_BQ * (FA_BKL + 8) floats: 10 KiB at 32 keys, 6 KiB at 16).
     u16* ps = vs + FA_BKL * PQ;
-    float* st = (float*)(ps + FA_BQ * (FA_BKL + 8));
+    float* st = (float*)(ps + FA_BQL * (FA_BKL + 8));
 #endif
     // The last query tiles see the most keys: start them first so the short ones fill the tail.
-    int pos0 = step[0], q0 = (gridDim.x - 1 - blockIdx.x) * FA_BQ, h = blockIdx.y, kvh = h / (nh / nkv), kvd = nkv * HD;
+    int pos0 = step[0], q0 = (gridDim.x - 1 - blockIdx.x) * FA_BQL, h = blockIdx.y, kvh = h / (nh / nkv), kvd = nkv * HD;
     int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t4 = lane & 3;
     int lr = (lane & 7) + ((lane >> 3) & 1) * 8, lc = (lane >> 4) * 8;  // ldmatrix row / column offsets of this lane
-    for (int i = tid; i < FA_BQ * HD / 4; i += 128) {
+    for (int i = tid; i < FA_BQL * HD / 4; i += FA_THREADS) {
         int r = i / (HD / 4), c = (i % (HD / 4)) * 4;
         float4 v = q0 + r < T ? *(const float4*)(q + (size_t)(q0 + r) * nh * HD + h * HD + c) : make_float4(0.f, 0.f, 0.f, 0.f);
-#if K_MODE >= 4
+#if TURBO(K_MODE)
         tq_wht4(v, (c >> 2) & 31, false);  // lane owns 4 dims of one 128-value WHT group (group = (c >> 2) >> 5)
 #endif
         *(uint2*)(qs + r * PQ + c) = make_uint2(h2pack(v.x * scale, v.y * scale), h2pack(v.z * scale, v.w * scale));
     }
-    int last = pos0 + min(q0 + FA_BQ, T) - 1;  // last key any query of the tile sees
+    int last = pos0 + min(q0 + FA_BQL, T) - 1;  // last key any query of the tile sees
     int qp[2] = {pos0 + q0 + warp * 16 + g, pos0 + q0 + warp * 16 + g + 8};
     float o[HD / 8][4] = {}, m[2] = {-INFINITY, -INFINITY}, l[2] = {0.0f, 0.0f};
-#if V_MODE >= 4
+#if TURBO(V_MODE)
     float invr[2] = {1.f, 1.f};
 #endif
 #if __CUDA_ARCH__ < 800 && GEMM_TC
@@ -7922,7 +8106,8 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
     float (&o2)[2][HD / 32][8] = reinterpret_cast<float (&)[2][HD / 32][8]>(o);
     float mT[2][2] = {{-INFINITY, -INFINITY}, {-INFINITY, -INFINITY}}, lT[2][2] = {};
 #endif
-    constexpr int N = FA_BKL * HD / 8 / 128;
+    static_assert((FA_BKL * HD) % (8 * FA_THREADS) == 0, "K/V tile must divide evenly across block threads");
+    constexpr int N = FA_BKL * HD / 8 / FA_THREADS;
 #if K_MODE == 0 && V_MODE == 0
     // f16: copy the V tile while the scores use K, and the next K tile while the sums use V (one block per SM,
     // so nothing else hides the loads); cp.async on sm_80+, a blocking copy at the same program point on sm_70.
@@ -7930,7 +8115,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
     auto ld = [&](int k0, u16* dst, const u16* src) {
 #pragma unroll
         for (int n = 0; n < N; n++) {
-            int i = tid + n * 128, r = i / (HD / 8), c = (i % (HD / 8)) * 8;
+            int i = tid + n * FA_THREADS, r = i / (HD / 8), c = (i % (HD / 8)) * 8;
             cp_async16(dst + r * PQ + c, src + (size_t)min(k0 + r, last) * kvd + kvh * HD + c, k0 + r <= last);
         }
         cp_async_commit();
@@ -7987,13 +8172,13 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
         uint4 kv[N], vv[N];
 #pragma unroll
         for (int n = 0; n < N; n++) {
-            int i = tid + n * 128, r = i / (HD / 8), c = (i % (HD / 8)) * 8;
+            int i = tid + n * FA_THREADS, r = i / (HD / 8), c = (i % (HD / 8)) * 8;
             size_t off = (size_t)min(k0 + r, last) * kvd + kvh * HD + c;
             ldkv<K_MODE, 8, TQ_KBITS>(kc, off, HD, (unsigned*)&kv[n]); ldkv<V_MODE, 8, TQ_VBITS>(vc, off, HD, (unsigned*)&vv[n]);
         }
 #pragma unroll
         for (int n = 0; n < N; n++) {
-            int i = tid + n * 128, r = i / (HD / 8), c = (i % (HD / 8)) * 8;
+            int i = tid + n * FA_THREADS, r = i / (HD / 8), c = (i % (HD / 8)) * 8;
             uint4 z = make_uint4(0, 0, 0, 0);
             *(uint4*)(ks + r * PQ + c) = k0 + r <= last ? kv[n] : z;
             *(uint4*)(vs + r * PQ + c) = k0 + r <= last ? vv[n] : z;
@@ -8080,7 +8265,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
                                                 ld_s32(pb + 4 * ks4), ld_s32(pb + 4 * ks4 + 2));
                     }
         }
-#elif MMA_FMA && !STRATA_HIP
+#elif MMA_FMA && !STRATA_HIP && !STRATA_PASCAL
         if (!skip) {
             const u16* qr0 = qs + (warp * 16 + g) * PQ;
             const u16* qr1 = qs + (warp * 16 + g + 8) * PQ;
@@ -8290,7 +8475,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
                     }
                 }
         }
-#elif MMA_FMA && !STRATA_HIP
+#elif MMA_FMA && !STRATA_HIP && !STRATA_PASCAL
         if (!skip) {
             u32 p0[FA_BKL], p1[FA_BKL];
 #pragma unroll
@@ -8400,7 +8585,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
         float sc = m[r] == -INFINITY ? 0.0f : expf(m[r] - M);
         float den = l[r] * sc + (sk == -INFINITY ? 0.0f : expf(sk - M));
         float inv = den > 0.0f ? sc / den : 0.0f;
-#if V_MODE >= 4
+#if TURBO(V_MODE)
         invr[r] = inv;  // store after each 128-value group is rotated below
 #else
 #pragma unroll
@@ -8411,7 +8596,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
             }
 #endif
     }
-#if V_MODE >= 4
+#if TURBO(V_MODE)
     // Every warp rotates one of its own query rows at a time, so all four warps work in parallel. tro is indexed by
     // warp, not by the four-lane group that produced the values: the four lanes g == gi own the row's 128 dims.
     // Two barriers per WHT group instead of three per (warp, row, group, half): 17 at head_dim 128, 34 at 256.
@@ -8607,7 +8792,7 @@ __device__ void attn_prefill_llama(const float* q, const u16* kc, const u16* vc,
     }
 }
 #define DEF_FA(HD) \
-    extern "C" __global__ void __launch_bounds__(128) attn_prefill_##HD(const float* q, const u16* kc, const u16* vc, \
+    extern "C" __global__ void __launch_bounds__(FA_THREADS_FOR(HD)) attn_prefill_##HD(const float* q, const u16* kc, const u16* vc, \
             const float* qg, float* out, const int* step, int T, int nh, int nkv, float scale, const unsigned* qm, int mw, \
             const float* sink, int win, int ts) { \
         if (LLAMA_Q8) attn_prefill_llama<HD>(q, kc, vc, qg, out, step, T, nh, nkv, scale, qm, mw, sink, win);         \
@@ -8729,6 +8914,112 @@ extern "C" __global__ void __launch_bounds__(128) attn_prefill_gather(const floa
     }
 }
 
+#if STRATA_HIP
+// NemoChonk prefill: `attn_prefill_gather`'s rows (sel lists [count, cells...], -1 dense; no gate) on the WMMA matrix
+// cores, for a query group of 16 and head_dim 256. grid = (T, nkv), block = 128 (4 waves): one query row, its 16
+// heads as one 16-row tile. Cells are gathered 32 at a time into shared memory as f16 (ldkv dequantizes q8 there).
+// S = Q K^T: wave w computes the 16 x 16 tile of cells 16 (w & 1) .. +16 over dims 128 (w >> 1) .. +128, and the two
+// halves add in shared memory; the online softmax is mla_attn_wmma's (wave w keeps heads 4w .. 4w + 3); O += P V:
+// wave w the dims 64 w .. +64. Q (times scale) and the softmax weights are rounded to f16, as the flash prefill does.
+extern "C" __global__ void __launch_bounds__(128) nc_attn_gather_wmma(const float* q, const u16* kc, const u16* vc, float* out,
+                                                                      const int* step, int nh, int nkv, float scale,
+                                                                      const int* sel, int sst) {
+#if GEMM_WMMA
+    constexpr int HD = 256, HS = HD + 8, C = 32;
+    __shared__ __align__(16) u16 ks[C * HS];
+    __shared__ __align__(16) u16 vs[C * HS];
+    __shared__ float sp[2 * 16 * 33];
+    __shared__ __align__(16) u16 ps[16 * 40];
+    __shared__ float al[16], sums[16];
+    const float ninf = __int_as_float(0xff800000);
+    const int t = blockIdx.x, kvh = blockIdx.y, w = threadIdx.x >> 5, l = threadIdx.x & 31, l16 = l & 15;
+    const int w0 = STRATA_WMMA_K0(l), nt = w & 1, kh = w >> 1;
+    const int* s = sel + (size_t)t * sst;
+    int n = s[0];
+    const bool dense = n < 0;
+    if (dense) n = step[0] + t + 1;
+    strata_hip::strata_hk qa[8];
+    {
+        const float* qr = q + ((size_t)t * nh + kvh * 16 + l16) * HD + kh * 128;
+#pragma unroll
+        for (int k = 0; k < 8; k++)
+#pragma unroll
+            for (int e = 0; e < STRATA_WMMA_K; e++) qa[k][e] = (_Float16)(qr[16 * k + w0 + e] * scale);
+    }
+    strata_hip::strata_f8 acc[4];
+#pragma unroll
+    for (int j = 0; j < 4; j++)
+#pragma unroll
+        for (int i = 0; i < 8; i++) acc[j][i] = 0.0f;
+    float rm[4] = {ninf, ninf, ninf, ninf}, rl[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int j0 = 0; j0 < n; j0 += C) {
+        __syncthreads();  // the last tile's K, V and P are read
+        for (int i = threadIdx.x; i < C * HD / 8; i += 128) {
+            int r = i / (HD / 8), c = i % (HD / 8), j = j0 + r;
+            unsigned kr[4] = {0u, 0u, 0u, 0u}, vr[4] = {0u, 0u, 0u, 0u};
+            if (j < n) {
+                size_t o = ((size_t)(dense ? j : s[1 + j]) * nkv + kvh) * HD + 8 * c;
+                ldkv<K_MODE, 8, TQ_KBITS>(kc, o, HD, kr);
+                ldkv<V_MODE, 8, TQ_VBITS>(vc, o, HD, vr);
+            }
+            *(uint4*)(ks + r * HS + 8 * c) = make_uint4(kr[0], kr[1], kr[2], kr[3]);
+            *(uint4*)(vs + r * HS + 8 * c) = make_uint4(vr[0], vr[1], vr[2], vr[3]);
+        }
+        __syncthreads();
+        {
+            strata_hip::strata_f8 c;
+#pragma unroll
+            for (int i = 0; i < 8; i++) c[i] = 0.0f;
+            const u16* kb = ks + (nt * 16 + l16) * HS + kh * 128 + w0;
+#pragma unroll
+            for (int k = 0; k < 8; k++) c = strata_hip::strata_wmma(qa[k], strata_hip::strata_ld_wmma(kb + 16 * k), c);
+#pragma unroll
+            for (int i = 0; i < 8; i++) sp[(kh * 16 + STRATA_WMMA_ROW(l, i)) * 33 + nt * 16 + l16] = c[i];
+        }
+        __syncthreads();
+        const bool ok = j0 + l < n;
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            int r = 4 * w + i;
+            float sv = ok ? sp[r * 33 + l] + sp[(16 + r) * 33 + l] : ninf, mx = sv;
+            for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, o));
+            float mn = fmaxf(rm[i], mx), a = expf(rm[i] - mn), p = ok ? expf(sv - mn) : 0.0f, sum = p;
+            for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffff, sum, o);
+            rl[i] = rl[i] * a + sum;
+            rm[i] = mn;
+            ps[r * 40 + l] = f2h(p);
+            if (l == 0) al[r] = a;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < 8; i++) {
+            float a = al[STRATA_WMMA_ROW(l, i)];
+#pragma unroll
+            for (int j = 0; j < 4; j++) acc[j][i] *= a;
+        }
+#pragma unroll
+        for (int k0 = 0; k0 < C; k0 += 16) {
+            strata_hip::strata_hk pa = strata_hip::strata_ld_wmma(ps + l16 * 40 + k0 + w0);
+            const u16* vb = vs + (k0 + w0) * HS + 64 * w + l16;
+#pragma unroll
+            for (int j = 0; j < 4; j++) acc[j] = strata_hip::strata_wmma(pa, strata_hip::strata_ld_wmma_t(vb + 16 * j, HS), acc[j]);
+        }
+    }
+    __syncthreads();
+    if (l == 0)
+        for (int i = 0; i < 4; i++) sums[4 * w + i] = rl[i];
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+        int r = STRATA_WMMA_ROW(l, i);
+        float inv = sums[r] > 0.0f ? 1.0f / sums[r] : 0.0f;
+        float* o = out + ((size_t)t * nh + kvh * 16 + r) * HD + 64 * w + l16;
+#pragma unroll
+        for (int j = 0; j < 4; j++) o[16 * j] = acc[j][i] * inv;
+    }
+#endif
+}
+#endif
 
 // ---- QSA sparse attention indexer (qwen4exp, see Model::qsa) ----
 // Raw indexer keys (128 dims) are pooled per block of 4 positions: mean, rms norm, NEOX rope at the block's first
@@ -9270,8 +9561,502 @@ extern "C" __global__ void ha_post(const float* q, const int* step, float* mq, i
 extern "C" __global__ void ha_wait(const unsigned int* mb, const unsigned int* seq) {
     unsigned int s = seq[0], spins = 0;
     while (((volatile const unsigned int*)mb)[16] != s) {
-        __nanosleep(64);
+        strata_nanosleep(64);
         if (++spins == (1u << 28)) __trap();  // tens of seconds: the CPU worker is gone
     }
     __threadfence_system();
+}
+
+#if STRATA_HIP
+// `STRATA_KTIME` (profiling): one thread runs n dependent FMAs, so the stream is busy while the host queues a forward
+// behind it and the kernels then run back to back as in a graph replay.
+extern "C" __global__ void kt_spin(float* p, int n) {
+    float x = p[0];
+    for (int i = 0; i < n; i++) x = fmaf(x, 0.9999f, 0.0001f);
+    if (x == 12345.0f) p[0] = x;
+}
+#endif
+
+// ---- NemoChonk (Mistral, `ModelConfig::hc_static`): static hyper-connections, Gated DeltaProduct, DSA lightning
+// indexer, clamped relu^2 FFNs, latent MoE router. The CPU reference is `src/model/nemochonk.rs`; these follow its
+// arithmetic order where that is cheap. ----
+
+// grid = (ceil(n / 256), tokens), block 256: out[t][i] = sum_s w[s] r[t][s n + i], the static read of `hc` streams
+// (rows of hc * n per token, stream-major) before its RMSNorm. The file stores w already activated.
+extern "C" __global__ void nc_hc_read(const float* r, const float* w, float* out, int n, int hc) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (i >= n) return;
+    const float* rt = r + (size_t)t * hc * n + i;
+    float s = 0.0f;
+    for (int c = 0; c < hc; c++) s += w[c] * rt[(size_t)c * n];
+    out[(size_t)t * n + i] = s;
+}
+
+// grid = (ceil(n / 256), tokens), block 256: r_i = sum_j mix[i hc + j] r_j + w_i (u + u2) per element, hc <= 4
+// (`hcs_write`); u2 may be null.
+extern "C" __global__ void nc_hc_write(float* r, const float* mix, const float* w, const float* u, const float* u2, int n, int hc) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (i >= n) return;
+    float* rt = r + (size_t)t * hc * n + i;
+    float old[4];
+    for (int c = 0; c < hc; c++) old[c] = rt[(size_t)c * n];
+    float uu = u[(size_t)t * n + i];
+    if (u2) uu += u2[(size_t)t * n + i];
+    for (int a = 0; a < hc; a++) {
+        float acc = 0.0f;
+        for (int b = 0; b < hc; b++) acc += mix[a * hc + b] * old[b];
+        rt[(size_t)a * n] = acc + w[a] * uu;
+    }
+}
+
+#if STRATA_HIP
+// rms_norm's quantizing path for one row read at xr (block 512 or 1024: the extra warps add zeros to the sum) (here shared memory): o = x * sc * w and its int8 row
+// q with scales qd, the same arithmetic in the same order, so the bits match rms_norm_q on the same row.
+__device__ __forceinline__ void nc_norm_q_row(const float* xr, const float* w, float* o, signed char* q, float* qd, int n, float eps) {
+    float s = 0.0f;
+    if (threadIdx.x < 256) {
+        int i = threadIdx.x;
+        for (; i + 768 < n; i += 1024) {
+            float a = xr[i], b = xr[i + 256], c = xr[i + 512], d = xr[i + 768];
+            s += a * a; s += b * b; s += c * c; s += d * d;
+        }
+        for (; i < n; i += 256) s += xr[i] * xr[i];
+    }
+    float sc = 1.0f / sqrtf(block_sum(s) / (float)n + eps);
+    for (int i0 = 0; i0 < n; i0 += blockDim.x * 8) {
+        int i = i0 + threadIdx.x * 8;
+        unsigned m = __ballot_sync(0xffffffff, i < n);
+        if (i >= n) continue;
+        float4 a = *(const float4*)(xr + i), c = *(const float4*)(xr + i + 4);
+        float4 wa = *(const float4*)(w + i), wc = *(const float4*)(w + i + 4);
+        a = make_float4(a.x * sc * wa.x, a.y * sc * wa.y, a.z * sc * wa.z, a.w * sc * wa.w);
+        c = make_float4(c.x * sc * wc.x, c.y * sc * wc.y, c.z * sc * wc.z, c.w * sc * wc.w);
+        *(float4*)(o + i) = a; *(float4*)(o + i + 4) = c;
+        quant8(a, c, i, q, qd, m);
+    }
+}
+
+// NemoChonk's stream write, read and RMSNorm in one launch: grid = tokens, block 1024, sets * n * 4 bytes of shared
+// memory (sets = 1 + (rw1 != 0)), n <= 4 * 1024. With mix: first the static write (nc_hc_write's arithmetic, its
+// stored values used below). Then for each set s: the read with weights rw[s] (nc_hc_read's sum) and rms_norm_q's
+// quantizing path into o[s] and its int8 rows q[s] (rows n apart). Also z[t zn, (t + 1) zn) = 0 (nc_zero) when z is
+// given. The bits match the separate launches. A thread's (up to 4) elements load together before any is used.
+extern "C" __global__ void __launch_bounds__(1024) nc_hc_rwn(float* r, int n, int hc, const float* mix, const float* ww, const float* u, const float* u2,
+        const float* rw0, const float* g0, float* o0, signed char* q0, const float* rw1, const float* g1, float* o1, signed char* q1,
+        float eps, float* z, int zn) {
+    extern __shared__ float sr[];
+    int t = blockIdx.x;
+    float* rt = r + (size_t)t * hc * n;
+    float v[4][4], uu[4];
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+        int i = threadIdx.x + k * blockDim.x;
+        if (i >= n) continue;
+#pragma unroll
+        for (int c = 0; c < 4; c++) if (c < hc) v[k][c] = rt[(size_t)c * n + i];
+        if (mix) {
+            uu[k] = u[(size_t)t * n + i];
+            if (u2) uu[k] += u2[(size_t)t * n + i];
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+        int i = threadIdx.x + k * blockDim.x;
+        if (i >= n) continue;
+        if (mix) {
+            float old[4];
+#pragma unroll
+            for (int c = 0; c < 4; c++) old[c] = v[k][c];
+#pragma unroll
+            for (int a = 0; a < 4; a++) {
+                if (a >= hc) continue;
+                float acc = 0.0f;
+#pragma unroll
+                for (int b = 0; b < 4; b++) if (b < hc) acc += mix[a * hc + b] * old[b];
+                float x = acc + ww[a] * uu[k];
+                rt[(size_t)a * n + i] = x;
+                v[k][a] = x;
+            }
+        }
+        float s = 0.0f;
+#pragma unroll
+        for (int c = 0; c < 4; c++) if (c < hc) s += rw0[c] * v[k][c];
+        sr[i] = s;
+        if (rw1) {
+            float s1 = 0.0f;
+#pragma unroll
+            for (int c = 0; c < 4; c++) if (c < hc) s1 += rw1[c] * v[k][c];
+            sr[n + i] = s1;
+        }
+    }
+    if (z) for (int i = threadIdx.x; i < zn; i += blockDim.x) z[(size_t)t * zn + i] = 0.0f;
+    __syncthreads();
+    int nt = gridDim.x;
+    nc_norm_q_row(sr, g0, o0 + (size_t)t * n, q0 + (size_t)t * n, (float*)(q0 + (size_t)nt * n) + t * (n / 32), n, eps);
+    if (rw1) nc_norm_q_row(sr + n, g1, o1 + (size_t)t * n, q1 + (size_t)t * n, (float*)(q1 + (size_t)nt * n) + t * (n / 32), n, eps);
+}
+#endif
+
+// relu(c tanh(x / c))^2 (`relu2_clamped`); c = 0 is plain relu^2.
+__device__ __forceinline__ float nc_relu2c(float x, float c) {
+    float t = c > 0.0f ? tanhf(x * (1.0f / c)) * c : x;
+    float r = fmaxf(t, 0.0f);
+    return r * r;
+}
+
+extern "C" __global__ void nc_relu2(float* x, int n, float c) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] = nc_relu2c(x[i], c);
+}
+
+// swiglu_q's launch (grid = (ceil(n / 256), rows), block 32) for the ungated FFN: x = relu2c(x) in place, and its
+// int8 rows in quant_xq's layout at out for the down GEMV.
+extern "C" __global__ void nc_relu2_q(float* x, int n, float c, signed char* out) {
+    size_t o = (size_t)blockIdx.y * n + blockIdx.x * 256;
+    int i = threadIdx.x * 8;
+    bool part = (int)blockIdx.x * 256 + 256 > n;
+    unsigned m = part ? __ballot_sync(0xffffffff, blockIdx.x * 256 + i < n) : 0xffffffff;
+    if (blockIdx.x * 256 + i >= n) return;
+    float4 a = *(const float4*)(x + o + i), b = *(const float4*)(x + o + i + 4);
+    a = make_float4(nc_relu2c(a.x, c), nc_relu2c(a.y, c), nc_relu2c(a.z, c), nc_relu2c(a.w, c));
+    b = make_float4(nc_relu2c(b.x, c), nc_relu2c(b.y, c), nc_relu2c(b.z, c), nc_relu2c(b.w, c));
+    *(float4*)(x + o + i) = a; *(float4*)(x + o + i + 4) = b;
+    float* d = (float*)(out + (size_t)gridDim.y * n) + o / 32;
+    if (part) quant8(a, b, i, out + o, d, m); else quant8(a, b, i, out + o, d);
+}
+
+// grid = (ceil(n / 256), tokens): x = 0 (n floats a token at stride n).
+extern "C" __global__ void nc_zero(float* x, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[(size_t)blockIdx.y * n + i] = 0.0f;
+}
+
+// Gated DeltaProduct, `P` delta-rule steps a token (`delta_product_head`). grid = (value heads nv, dv / (8 R)[, rows]),
+// block 256. As deltanet_seq: a state row (dk floats, dk in 64/128/256) lives in the registers of L = dk / 16 lanes,
+// R = 32 / L rows a warp, 8 R rows a block. The tokens run in order; per token:
+//   S *= exp(g) once; for p < P: d = beta_p (v_p - S k_p), S += d k_p^T; o = S q * scale (read once, after the steps).
+// y + t * ych = [q nk dk | k P nk dk | v P nv dv] after conv + SiLU, not normalized: q and each k_p are l2-normalized
+// here as `l2_norm_eps` (x / sqrt(sum x^2 + l2eps)). beta: raw, P nv a token (step-major, sigmoid here); alpha: raw, nv
+// a token (g = softplus(alpha + dtb) * a here). o: nv dv a token.
+// tab: grid.z rows of one token each (row r as token r of y, beta, alpha and o), its state at tab[2 r + 1].
+extern "C" __global__ void __launch_bounds__(256) nc_deltaprod(const float* y, float* S, const float* beta, const float* alpha,
+        const float* dtb, const float* ga, float* o, int nk, int nv, int dk, int dv, int P, float scale, float l2eps,
+        int T, int ych, const u64* tab) {
+    __shared__ __align__(16) float kq[5 * 256];   // [q | k_0 .. k_{P-1}], P <= 4, dk <= 256
+    __shared__ float vs[4 * 64];                 // [P][rows of the block] (8 R <= 64)
+    __shared__ float gb[8];                      // beta_0 .. beta_{P-1}, then the decay at [7]
+    if (tab) {
+        size_t r = blockIdx.z;
+        S = (float*)tab[2 * r + 1]; y += r * ych; beta += r * P * nv; alpha += r * nv; o += r * nv * dv;
+    }
+    int L = dk >> 4, R = 32 / L, lane = threadIdx.x & 31, s = lane % L, vh = blockIdx.x, kh = vh % nk;
+    int rb = 8 * R, jb = blockIdx.y * rb, w = threadIdx.x >> 5, j0 = jb + w * R, j = j0 + lane / L;
+    bool act = j0 < dv;
+    float r[16];
+    float4* row = (float4*)(S + ((size_t)vh * dv + (act ? j : 0)) * dk);
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        float4 v = act ? row[s + L * i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        r[4 * i] = v.x; r[4 * i + 1] = v.y; r[4 * i + 2] = v.z; r[4 * i + 3] = v.w;
+    }
+    for (int t = 0; t < T; t++) {
+        const float* yt = y + (size_t)t * ych;
+        __syncthreads();
+        for (int i = threadIdx.x; i < (1 + P) * dk; i += 256) {
+            int p = i / dk - 1, c = i % dk;
+            kq[i] = p < 0 ? yt[kh * dk + c] : yt[nk * dk + ((size_t)p * nk + kh) * dk + c];
+        }
+        for (int i = threadIdx.x; i < P * rb; i += 256) {
+            int p = i / rb, c = i % rb;
+            vs[i] = jb + c < dv ? yt[(size_t)(1 + P) * nk * dk + ((size_t)p * nv + vh) * dv + jb + c] : 0.0f;
+        }
+        if (threadIdx.x < P) gb[threadIdx.x] = sigmoid(beta[(size_t)t * P * nv + threadIdx.x * nv + vh]);
+        if (threadIdx.x == 32) gb[7] = expf(softplus(alpha[(size_t)t * nv + vh] + dtb[vh]) * ga[vh]);
+        __syncthreads();
+        // l2 norms: warp w < 1 + P normalizes vector w of kq.
+        if (w < 1 + P) {
+            float* v = kq + w * dk;
+            float ss = 0.0f;
+            for (int i = lane; i < dk; i += 32) ss += v[i] * v[i];
+            ss = warp_sum(ss);
+            float n = (float)dk, sc = 1.0f / sqrtf(ss / n + l2eps / n), isn = 1.0f / sqrtf(n);
+            for (int i = lane; i < dk; i += 32) v[i] = v[i] * sc * isn;
+        }
+        __syncthreads();
+        if (!act) continue;
+        float gd = gb[7];
+#pragma unroll
+        for (int i = 0; i < 16; i++) r[i] *= gd;
+        for (int p = 0; p < P; p++) {
+            const float4* k4 = (const float4*)(kq + (1 + p) * dk) + s;
+            float sk = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                float4 kv = k4[L * i];
+                sk += r[4 * i] * kv.x + r[4 * i + 1] * kv.y + r[4 * i + 2] * kv.z + r[4 * i + 3] * kv.w;
+            }
+            for (int off = L >> 1; off; off >>= 1) sk += __shfl_xor_sync(0xffffffff, sk, off);
+            float d = gb[p] * (vs[p * rb + j - jb] - sk);
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                float4 kv = k4[L * i];
+                r[4 * i] += d * kv.x; r[4 * i + 1] += d * kv.y; r[4 * i + 2] += d * kv.z; r[4 * i + 3] += d * kv.w;
+            }
+        }
+        const float4* q4 = (const float4*)kq + s;
+        float oq = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            float4 qv = q4[L * i];
+            oq += r[4 * i] * qv.x + r[4 * i + 1] * qv.y + r[4 * i + 2] * qv.z + r[4 * i + 3] * qv.w;
+        }
+        for (int off = L >> 1; off; off >>= 1) oq += __shfl_xor_sync(0xffffffff, oq, off);
+        if (s == 0) o[(size_t)t * nv * dv + vh * dv + j] = oq * scale;
+    }
+    if (!act) return;
+#pragma unroll
+    for (int i = 0; i < 4; i++) row[s + L * i] = make_float4(r[4 * i], r[4 * i + 1], r[4 * i + 2], r[4 * i + 3]);
+}
+
+// grid = heads (all tokens' heads in a row), block 128: the gate first, then the norm (Mamba2 norm_before_gate =
+// false): o_h = rmsnorm(o_h * silu(z_h)) * w[(head % wh) n + i], in place. wh: heads the weight covers (1: shared).
+// xq not null: also quant_xq's layout of the output (rows = tokens).
+extern "C" __global__ void nc_norm_gate(float* o, const float* w, const float* z, int n, int wh, float eps, signed char* xq) {
+    float* h = o + (size_t)blockIdx.x * n;
+    const float* zh = z + (size_t)blockIdx.x * n;
+    const float* wr = w + (size_t)(blockIdx.x % wh) * n;
+    float s = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) { float v = h[i] * silu(zh[i]); h[i] = v; s += v * v; }
+    float sc = 1.0f / sqrtf(block_sum(s) / (float)n + eps);
+    __syncthreads();
+    for (int i = threadIdx.x; i < n; i += blockDim.x) h[i] = h[i] * sc * wr[i];
+    if (!xq) return;
+    __syncthreads();
+    size_t b = (size_t)blockIdx.x * n;
+    for (int i0 = 0; i0 < n; i0 += blockDim.x * 8) {
+        int i = i0 + threadIdx.x * 8;
+        unsigned m = __ballot_sync(0xffffffff, i < n);
+        if (i < n) quant8(*(const float4*)(h + i), *(const float4*)(h + i + 4), i, xq + b, (float*)(xq + (size_t)gridDim.x * n) + b / 32, m);
+    }
+}
+
+// grid = rows, block 256: LayerNorm with bias, out = (x - mean) / sqrt(var + eps) * w + b (population variance).
+extern "C" __global__ void nc_layer_norm(const float* x, int xs, const float* w, const float* b, float* out, int os, int n, float eps) {
+    const float* xr = x + (size_t)blockIdx.x * xs;
+    float* orow = out + (size_t)blockIdx.x * os;
+    float s = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) s += xr[i];
+    float mean = block_sum(s) / (float)n;
+    float v = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) { float d = xr[i] - mean; v += d * d; }
+    float sc = 1.0f / sqrtf(block_sum(v) / (float)n + eps);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) orow[i] = (xr[i] - mean) * sc * w[i] + b[i];
+}
+
+// grid = tokens (or rows), block = d (a multiple of 32, <= 1024): the DSA indexer key of each token, LayerNorm of its
+// raw `indexer.attn_k` row, stored at row `pos` of the key cache ik (d floats a position). pos = step[0] + t, or with
+// tab step[2 t] and the cache at tab[2 t] (one row a slot).
+extern "C" __global__ void nc_dsa_key(const float* raw, const float* w, const float* b, float* ik, const int* step, int d, float eps, const u64* tab) {
+    int t = blockIdx.x, i = threadIdx.x;
+    int pos = tab ? step[2 * t] : step[0] + t;
+    if (tab) ik = (float*)tab[2 * t];
+    float x = raw[(size_t)t * d + i];
+    float mean = block_sum(x) / (float)d;
+    float dv = x - mean;
+    float sc = 1.0f / sqrtf(block_sum(dv * dv) / (float)d + eps);
+    ik[(size_t)pos * d + i] = dv * sc * w[i] + b[i];
+}
+
+// grid = (cell blocks, rows), block 256 (8 warps, a cell a warp at a time): the lightning-indexer score of each cell
+// c <= pos of row r, sum_h (wsc iw[h]) relu(iq_h . ik_c) over NH heads of 128 (`dsa_cells`), into score row r (nbs
+// floats). A row that sees at most `top` cells is dense and scores nothing. pos and the key cache as nc_dsa_key.
+// iq: rows of NH * 128, iw: rows of NH.
+#define NC_DSA_D 128
+extern "C" __global__ void nc_dsa_score(const float* iq, const float* iw, const float* ik, float* score, const int* step,
+                                        int nh, float wsc, int nbs, int top, const u64* tab) {
+    __shared__ float4 sq[8 * NC_DSA_D / 4];
+    __shared__ float sw[8];
+    int r = blockIdx.y, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int pos = tab ? step[2 * r] : step[0] + r;
+    if (tab) ik = (const float*)tab[2 * r];
+    int n = pos + 1;
+    if (n <= top) return;
+    for (int i = threadIdx.x; i < nh * NC_DSA_D / 4; i += blockDim.x) sq[i] = ((const float4*)(iq + (size_t)r * nh * NC_DSA_D))[i];
+    if (threadIdx.x < nh) sw[threadIdx.x] = iw[(size_t)r * nh + threadIdx.x] * wsc;
+    __syncthreads();
+    float* sr = score + (size_t)r * nbs;
+    for (int c = blockIdx.x * 8 + w; c < n; c += gridDim.x * 8) {
+        float4 k = ((const float4*)(ik + (size_t)c * NC_DSA_D))[lane];
+        float s = 0.0f;
+        for (int h = 0; h < nh; h++) {
+            float4 q = sq[h * (NC_DSA_D / 4) + lane];
+            float dot = warp_sum(q.x * k.x + q.y * k.y + q.z * k.z + q.w * k.w);
+            s += fmaxf(dot, 0.0f) * sw[h];
+        }
+        if (lane == 0) sr[c] = s == 0.0f ? 0.0f : s;  // -0 and +0 are one key
+    }
+}
+
+// Order-preserving unsigned key of a float (larger float, larger key).
+__device__ __forceinline__ unsigned nc_fkey(float f) {
+    unsigned u = __float_as_uint(f);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+// libstdc++ `__heap_select` with comp(a, b) = score[a] > score[b] over cells 0 .. n-1 into h (top ints), as
+// `heap_select_top`: the cells llama.cpp's CPU top_k keeps, ties included. One thread.
+__device__ void nc_heap_adjust(int* h, const float* sc, int hole, int len, int v) {
+    int top_i = hole, child = hole;
+    while (child < (len - 1) / 2) {
+        child = 2 * (child + 1);
+        if (sc[h[child]] > sc[h[child - 1]]) child--;
+        h[hole] = h[child];
+        hole = child;
+    }
+    if ((len & 1) == 0 && len >= 2 && child == (len - 2) / 2) {
+        child = 2 * (child + 1);
+        h[hole] = h[child - 1];
+        hole = child - 1;
+    }
+    while (hole > top_i) {
+        int parent = (hole - 1) / 2;
+        if (!(sc[h[parent]] > sc[v])) break;
+        h[hole] = h[parent];
+        hole = parent;
+    }
+    h[hole] = v;
+}
+
+// grid = rows, block 1024: the `top` best cells of score row r (nbs floats) of a row that sees more than `top` cells,
+// as sel row r (sst ints) = [top, cells...] for the attention kernels; a dense row gets count -1. The set is
+// heap_select_top's: every cell above the top-th largest score, and of the cells tied with it the ones libstdc++
+// keeps. When all tied cells fit (the usual case) that is all of them, found by a radix select; otherwise one thread
+// replays the heap (rare: ties at the threshold, such as many cells scoring exactly 0). heap: top ints a row of
+// global scratch for that replay.
+extern "C" __global__ void __launch_bounds__(1024) nc_dsa_select(const float* score, int* sel, int* heap, const int* step,
+                                                                 int nbs, int top, int sst, int rows_tab) {
+    int r = blockIdx.x, tid = threadIdx.x;
+    int pos = rows_tab ? step[2 * r] : step[0] + r, n = pos + 1;
+    const float* sr = score + (size_t)r * nbs;
+    sel += (size_t)r * sst;
+    if (n <= top) { if (tid == 0) sel[0] = -1; return; }
+    __shared__ int hist[256];
+    __shared__ unsigned sthr;
+    __shared__ int skk, seq_tot;
+    unsigned thr = 0, hi = 0;
+    int kk = top;
+    for (int sh = 24; sh >= 0; sh -= 8) {
+        for (int i = tid; i < 256; i += blockDim.x) hist[i] = 0;
+        __syncthreads();
+        for (int i = tid; i < n; i += blockDim.x) { unsigned u = nc_fkey(sr[i]); if ((u & hi) == thr) atomicAdd(&hist[(u >> sh) & 255], 1); }
+        __syncthreads();
+        if (tid == 0) {
+            int bin = 255;
+            for (; bin > 0 && kk > hist[bin]; bin--) kk -= hist[bin];
+            sthr = thr | (unsigned)bin << sh; skk = kk;
+            if (sh == 0) seq_tot = hist[bin];  // cells equal to the threshold
+        }
+        __syncthreads();
+        thr = sthr; kk = skk; hi |= 255u << sh;
+        __syncthreads();
+    }
+    if (seq_tot != kk) {
+        // Ties at the threshold that do not all fit: replay libstdc++'s heap on one thread.
+        if (tid == 0) {
+            int* h = heap + (size_t)r * top;
+            for (int i = 0; i < top; i++) h[i] = i;
+            if (top >= 2) for (int p = (top - 2) / 2; ; p--) { nc_heap_adjust(h, sr, p, top, h[p]); if (p == 0) break; }
+            for (int i = top; i < n; i++) if (sr[i] > sr[h[0]]) nc_heap_adjust(h, sr, 0, top, i);
+            for (int i = 0; i < top; i++) sel[1 + i] = h[i];
+            sel[0] = top;
+        }
+        return;
+    }
+    // Every cell >= the threshold, in cell order.
+    int cs = (n + blockDim.x - 1) / blockDim.x, i0 = min(n, tid * cs), i1 = min(n, i0 + cs), cnt = 0, tot;
+    for (int i = i0; i < i1; i++) cnt += nc_fkey(sr[i]) >= thr;
+    int o = block_scan(cnt, &tot);
+    for (int i = i0; i < i1; i++) if (nc_fkey(sr[i]) >= thr) sel[1 + o++] = i;
+    if (tid == 0) sel[0] = top;
+}
+
+// The NemoChonk router's top-k in one warp (as minicpm5_topk_warp): sigmoid gate; selection by prob + bias (space 1),
+// logit + bias (space 2) or prob (0, or no bias); weights = the unbiased probs of the k picks, normalized (sum clamped
+// at 2^-14) and times extra_scale (0: none). Ties to the lower expert.
+__device__ void nc_topk_warp(const float* p, const float* bias, int space, int n, int k, float extra_scale, int lane, int& id, float& w) {
+    float prob[TOPK_R], score[TOPK_R];
+    for (int r = 0; r < TOPK_R; r++) {
+        int i = lane + 32 * r;
+        prob[r] = i < n ? 1.0f / (1.0f + expf(-p[i])) : 0.0f;
+        score[r] = i >= n ? -INFINITY : !bias || space == 0 ? prob[r] : space == 1 ? prob[r] + bias[i] : p[i] + bias[i];
+    }
+    unsigned taken = 0;
+    float sum = 0.0f, mine = 0.0f;
+    id = 0;
+    for (int j = 0; j < k; j++) {
+        unsigned bk = 0, bi = 0xffffffffu;
+        for (int r = 0; r < TOPK_R; r++) {
+            unsigned i = lane + 32 * r;
+            unsigned key = ink_f2key(score[r]);
+            if (i < (unsigned)n && !(taken >> r & 1) && key > bk) { bk = key; bi = i; }
+        }
+        unsigned mk = warp_max_u(bk);
+        bi = warp_min_u(bk == mk ? bi : 0xffffffffu);
+        float selected = 0.0f;
+        if ((bi & 31) == (unsigned)lane) { taken |= 1u << (bi >> 5); selected = prob[bi >> 5]; }
+        selected = __shfl_sync(0xffffffff, selected, bi & 31);
+        if (lane == j) { id = bi; mine = selected; }
+        sum += selected;
+    }
+    float scale = 1.0f / fmaxf(sum, 6.103515625e-5f);
+    if (extra_scale != 0.0f) scale *= extra_scale;
+    w = mine * scale;
+}
+
+// moe_route with the NemoChonk router (nc_topk_warp): the same outputs, mailbox and host-share words. h: the expert
+// input the CPU worker gets (the latent, nh floats a token).
+extern "C" __global__ void nc_moe_route(const float* p, int n, int k, float extra_scale, const int* table, int* ids,
+                                        float* wts, int* slots, float* wh, const float* h, unsigned int* mb, int nh,
+                                        int h_off, const int* step, int T, int* pid, int* hid, int hmin, const float* bias, int space) {
+    __shared__ int miss;
+    int lane = threadIdx.x & 31, kt = k * T;
+    unsigned int seq = step[1];
+    if (threadIdx.x == 0) miss = 0;
+    __syncthreads();
+    for (int t = threadIdx.x >> 5; t < T; t += blockDim.x >> 5) {
+        int id;
+        float w;
+        nc_topk_warp(p + (size_t)t * n, bias, space, n, k, extra_scale, lane, id, w);
+        int s = lane < k ? table[id] : 0;
+        unsigned missed = __ballot_sync(0xffffffffu, lane < k && s < 0);
+        int host = hid && hmin > 0 && __popc(missed) >= hmin ? 31 - __clz(missed) : -1;
+        if (lane < k) {
+            int o = t * k + lane;
+            ids[o] = id; wts[o] = w; slots[o] = s; wh[o] = s >= 0 || lane == host ? w : 0.0f;
+            if (hid) hid[o] = lane == host ? id : -1;
+            if (mb) { mb[32 + o] = id; mb[32 + kt + o] = __float_as_uint(w); mb[32 + 2 * kt + o] = lane == host ? -2 : s; }
+            if (pid && t == T - 1) pid[lane] = id;
+            if (s < 0) miss = 1;
+        }
+    }
+    __syncthreads();
+    if (!mb) return;
+    if (threadIdx.x == 0) mb[1] = T;
+    if (!miss) { if (threadIdx.x == 0) ((volatile unsigned int*)mb)[2] = seq; return; }
+    for (int i = threadIdx.x; i < nh * T; i += blockDim.x) mb[h_off + i] = __float_as_uint(h[i]);
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) *(volatile unsigned int*)mb = seq;
+}
+
+// grid = (ceil(n / 256), rows): kv_store for one token a row, row t at position step[2 t] of the caches at kvt[2 t]
+// (K) and kvt[2 t + 1] (V), as rms_norm_rope_qk_rows stores them (no norm, no RoPE: NemoChonk's NoPE MQA).
+extern "C" __global__ void nc_kv_store_rows(const float* k, const float* v, const u64* kvt, int n, const int* step, int hd) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (i >= n) return;
+    u16* kc = (u16*)kvt[2 * t];
+    u16* vc = (u16*)kvt[2 * t + 1];
+    size_t e = (size_t)step[2 * t] * n + i;
+    kv_store_one<K_MODE, TQ_KBITS>(kc, e, hd, k[(size_t)t * n + i], 1.0f);
+    kv_store_one<V_MODE, TQ_VBITS>(vc, e, hd, v[(size_t)t * n + i], 1.0f);
 }

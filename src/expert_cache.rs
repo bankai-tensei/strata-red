@@ -13,6 +13,13 @@ const LONG_KEEP: f32 = 0.999;
 
 pub const MATS: [&str; 3] = ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"];
 
+/// Matrix `i` of `MATS` of layer `il`, None for the gate of a layer whose experts have none (NemoChonk's up -> clamped
+/// relu^2 -> down, `cpu_moe::experts_ungated`). Such a layer's slots hold up and down; its gate `Mat` is empty.
+pub fn expert_mat<'m>(m: &'m Model, il: usize, i: usize) -> anyhow::Result<Option<crate::weights::Tensor<'m>>> {
+    if i == 0 && crate::cpu_moe::experts_ungated(m, il) { return Ok(None) }
+    m.w.layer(il, MATS[i]).map(Some)
+}
+
 #[derive(Clone, Copy)]
 pub struct Mat { pub ty: GgmlType, pub rows: usize, pub cols: usize, pub off: usize, pub bytes: usize }
 
@@ -35,8 +42,9 @@ fn place_in(layers: &mut [Option<LayerExperts>], pools: &mut [Pool], n_expert: u
     let lx = layers[il].as_mut().unwrap();
     let mats = lx.mats;
     let pool = &mut pools[lx.pool];
-    for (name, mat) in MATS.iter().zip(&mats) {
-        let t = m.w.layer(il, name)?.expert(e, n_expert);
+    for (i, mat) in mats.iter().enumerate() {
+        let Some(t) = expert_mat(m, il, i)? else { continue };
+        let t = t.expert(e, n_expert);
         let o = slot * pool.slot_bytes + mat.off;
         debug_assert_eq!(t.data.len(), mat.bytes);
         gpu.htod(t.data, &pool.buf, o)?;
@@ -132,6 +140,13 @@ impl Evicted {
 }
 
 pub struct ExpertCache {
+    /// NemoChonk: `adapt`'s uploads on a copy thread (`Backend::async_upload`; `STRATA_NC_ASYNC_SWAP=0`: in the
+    /// step). First, so that it drops (and finishes its copies) before the pools.
+    up: Option<Box<dyn crate::backend::AsyncUpload>>,
+    /// Swaps on the copy thread: id -> (layer, expert, pool, slot). The slot already belongs to the expert in `owner`;
+    /// the table points at it once the copy has landed (`poll`).
+    inflight: std::collections::HashMap<u64, (usize, usize, usize, usize)>,
+    next_up: u64,
     pools: Vec<Pool>,
     /// (slot bytes, experts) of each pool, to allocate it again in `resize`.
     specs: Vec<(usize, usize)>,
@@ -222,6 +237,7 @@ fn map_experts(m: &Model, gpu: &dyn Backend, layers: &[Option<(usize, [Mat; 3])>
     for (il, l) in layers.iter().enumerate() {
         let Some((_, mats)) = l else { continue };
         for (i, name) in MATS.iter().enumerate() {
+            if mats[i].bytes == 0 && crate::cpu_moe::experts_ungated(m, il) { continue }
             let Ok(w) = m.w.layer(il, name) else {
                 give_back();
                 crate::say!("expert pages: layer {il} has no {name} tensor to read in place, the experts go to device memory (STRATA_MAP_EXPERTS)");
@@ -278,8 +294,9 @@ impl ExpertCache {
             if !c.is_moe_layer(il) || !range.contains(&il) { layers.push(None); continue; }
             let mut off = 0;
             let mut mats = [Mat { ty: GgmlType::F32, rows: 0, cols: 0, off: 0, bytes: 0 }; 3];
-            for (i, name) in MATS.iter().enumerate() {
-                let t = m.w.layer(il, name)?.expert(0, n);
+            for i in 0..MATS.len() {
+                let Some(t) = expert_mat(m, il, i)? else { mats[i].off = off; continue };
+                let t = t.expert(0, n);
                 mats[i] = Mat { ty: t.ty, rows: t.rows, cols: t.cols, off, bytes: t.data.len() };
                 off = (off + t.data.len()).next_multiple_of(16);  // GEMV kernels read 8-byte words
             }
@@ -345,11 +362,12 @@ impl ExpertCache {
             });
         }
         let prompt = vec![0.0; counts.len()];
-        let mut cache = ExpertCache { pools, specs: pool_specs, margin, full: (0, 0), layers: out, n_expert: n, evict: None, counts, long, prompt, steady, profile, recorded: false, swaps: 0, mapped,
+        let mut cache = ExpertCache { up: None, inflight: Default::default(), next_up: 0, pools, specs: pool_specs, margin, full: (0, 0), layers: out, n_expert: n, evict: None, counts, long, prompt, steady, profile, recorded: false, swaps: 0, mapped,
             arena: arena.is_some() && !mapped };
         if mapped { return Ok(cache); }
         cache.fill(m, gpu, true)?;
         cache.full = (cache.slot_bytes_total(), cache.slots());
+        if c.hc_static && std::env::var("STRATA_NC_ASYNC_SWAP").map_or(true, |v| v != "0") { cache.up = gpu.async_upload(); }
         Ok(cache)
     }
 
@@ -365,7 +383,7 @@ impl ExpertCache {
         let pre = crate::weights::Prefetch::start();
         let mut rs = Vec::new();
         for &i in &order {
-            for name in MATS { let t = m.w.layer(i / n, name)?.expert(i % n, n); rs.push((t.data.as_ptr() as usize, t.data.len())); }
+            for j in 0..MATS.len() { if let Some(t) = expert_mat(m, i / n, j)? { let t = t.expert(i % n, n); rs.push((t.data.as_ptr() as usize, t.data.len())); } }
         }
         pre.send(rs);
         // The hottest two thirds leave the page cache once on the card (`drop_cached`): loading a model larger than
@@ -389,6 +407,7 @@ impl ExpertCache {
     /// caller clears them. Returns whether the slots changed.
     pub fn resize(&mut self, m: &Model, gpu: &dyn Backend, budget: usize) -> anyhow::Result<bool> {
         if self.mapped || self.arena { return Ok(false); }
+        self.drain(m, gpu)?;
         let total: usize = self.specs.iter().map(|(b, k)| b * k).sum();
         let frac = (budget.min(self.full.0) as f64 / total.max(1) as f64).min(1.0);
         let want: Vec<usize> = self.specs.iter().map(|&(_, k)| pool_slots(frac, k, 1)).collect();
@@ -431,9 +450,10 @@ impl ExpertCache {
         self.pools.first().map_or(0, |p| p.buf.addr() + self.pools.iter().map(|q| q.buf.len()).sum::<usize>() as u64)
     }
 
-    pub(crate) fn fit_below(&mut self, gpu: &dyn Backend, limit: u64) -> anyhow::Result<(u64, bool)> {
+    pub(crate) fn fit_below(&mut self, m: &Model, gpu: &dyn Backend, limit: u64) -> anyhow::Result<(u64, bool)> {
         anyhow::ensure!(!gpu.beside_active(), "fit_below runs outside a block that splits the queues (beside, batch, a copy block), so its copies share one");
         anyhow::ensure!(self.arena, "fit_below moves the pools of one arena, not separately allocated ones");
+        self.drain(m, gpu)?;
         let Some(base) = self.pools.first().map(|p| p.buf.addr()) else { return Ok((limit, false)) };
         let mut changed = false;
         let (mut out, mut back) = (0, 0);
@@ -499,7 +519,7 @@ impl ExpertCache {
             let stride = self.pools[p].slot_bytes;
             let bound = self.pools.get(p + 1).map_or(limit, |q| q.buf.addr().min(limit));
             if end + stride as u64 > bound { back_why = "the pool strip is full"; break }
-            let restored = match self.restore_slot(gpu, p, end, stride) {
+            let restored = match self.restore_slot(m, gpu, p, end, stride) {
                 Ok(v) => v,
                 Err(e) => { let _ = gpu.sync(); self.sync_dirty(gpu, &dirty)?; return Err(e) }
             };
@@ -530,6 +550,8 @@ impl ExpertCache {
     }
 
     fn evict_put(&mut self, gpu: &dyn Backend, p: usize, il: usize, e: usize, slot: usize) -> anyhow::Result<bool> {
+        // No host cache but a copy thread (NemoChonk): the expert leaves, `restore_slot` uploads it from the model.
+        if self.evict.is_none() && self.up.is_some() { return Ok(true) }
         let Some(ev) = self.evict.as_mut() else { return Ok(false) };
         let stride = self.pools[p].slot_bytes;
         let Some(off) = ev.room(stride) else { return Ok(false) };
@@ -541,7 +563,8 @@ impl ExpertCache {
         Ok(true)
     }
 
-    fn restore_slot(&mut self, gpu: &dyn Backend, p: usize, end: u64, stride: usize) -> anyhow::Result<Option<usize>> {
+    fn restore_slot(&mut self, m: &Model, gpu: &dyn Backend, p: usize, end: u64, stride: usize) -> anyhow::Result<Option<usize>> {
+        if self.evict.is_none() && self.up.is_some() { return self.restore_async(m, p, end, stride); }
         let Some(ev) = self.evict.as_mut() else { return Ok(None) };
         let n = self.n_expert;
         let hot = |il: usize, e: usize| self.counts[il * n + e] + 0.01 * self.long[il * n + e];
@@ -557,6 +580,31 @@ impl ExpertCache {
         self.layers[il].as_mut().unwrap().table[e] = (at / stride) as i32;
         self.pools[p].owner.push((il, e));
         self.pools[p].buf = view;
+        Ok(Some(il))
+    }
+
+    /// `restore_slot` without a host cache: the slot at `end` goes to the pool's hottest expert off the card, its
+    /// upload from the model on the copy thread (the table points at it once it has landed).
+    fn restore_async(&mut self, m: &Model, p: usize, end: u64, stride: usize) -> anyhow::Result<Option<usize>> {
+        let n = self.n_expert;
+        let busy: std::collections::HashSet<usize> = self.inflight.values().map(|&(il, e, ..)| il * n + e).collect();
+        let hot = |i: usize| self.counts[i] + 0.01 * self.long[i];
+        let mut best: Option<usize> = None;
+        for (il, l) in self.layers.iter().enumerate() {
+            let Some(l) = l.as_ref().filter(|l| l.pool == p) else { continue };
+            for e in (0..n).filter(|&e| l.table[e] < 0) {
+                let i = il * n + e;
+                if !busy.contains(&i) && best.is_none_or(|b| hot(i) > hot(b)) { best = Some(i); }
+            }
+        }
+        let Some(i) = best else { return Ok(None) };
+        let (il, e) = (i / n, i % n);
+        let at = (end - self.pools[p].buf.addr()) as usize;
+        let view = Buf::new(self.pools[p].buf.addr(), at + stride, self.pools[p].buf.clone());
+        let base = view.addr() + at as u64;
+        self.pools[p].owner.push((il, e));
+        self.pools[p].buf = view;
+        self.submit_upload(m, il, e, p, at / stride, base)?;
         Ok(Some(il))
     }
 
@@ -733,10 +781,115 @@ impl ExpertCache {
         if self.profile.is_none() { return Ok(()); }
         for c in &mut self.counts { *c *= KEEP; }
         for c in &mut self.long { *c *= LONG_KEEP; }
+        if self.up.is_some() && self.evict.is_none() { return self.swap_async(m, gpu, max_swaps); }
         self.swap(m, gpu, max_swaps)
     }
 
+    /// Point the tables at the experts whose uploads landed (each step; nothing without a copy thread).
+    pub fn poll(&mut self, m: &Model, gpu: &dyn Backend) -> anyhow::Result<()> {
+        let Some(up) = self.up.as_mut() else { return Ok(()) };
+        let ids = up.done();
+        self.land(m, gpu, ids)
+    }
+
+    /// Wait for every upload on the copy thread and point the tables at them: before any other change of the pools.
+    fn drain(&mut self, m: &Model, gpu: &dyn Backend) -> anyhow::Result<()> {
+        let Some(up) = self.up.as_mut() else { return Ok(()) };
+        if self.inflight.is_empty() { return Ok(()); }
+        let ids = up.drain();
+        self.land(m, gpu, ids)?;
+        // Ids of a failed thread never land: upload those here, and stop using the thread.
+        if !self.inflight.is_empty() {
+            self.up = None;
+            for (_, (il, e, _, slot)) in std::mem::take(&mut self.inflight) { self.place(m, gpu, il, e, slot, true, Pages::Cold)?; }
+        }
+        Ok(())
+    }
+
+    fn land(&mut self, m: &Model, gpu: &dyn Backend, ids: Vec<u64>) -> anyhow::Result<()> {
+        static CHECK: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("STRATA_NC_SWAP_CHECK").is_ok_and(|v| v == "1"));
+        let mut touched = Vec::new();
+        for id in ids {
+            let Some((il, e, p, slot)) = self.inflight.remove(&id) else { continue };
+            debug_assert_eq!(self.pools[p].owner[slot], (il, e));
+            // `STRATA_NC_SWAP_CHECK=1`: the slot holds the expert's bytes once its upload has landed.
+            if *CHECK {
+                let lx = self.layers[il].as_ref().unwrap();
+                for (i, mat) in lx.mats.iter().enumerate() {
+                    let Some(t) = expert_mat(m, il, i)? else { continue };
+                    let mut got = vec![0u8; mat.bytes];
+                    gpu.dtoh(&self.pools[p].buf, slot * self.pools[p].slot_bytes + mat.off, &mut got)?;
+                    anyhow::ensure!(got == t.expert(e, self.n_expert).data, "swap check: layer {il} expert {e} slot {slot} mat {i} differs after its upload");
+                }
+            }
+            self.layers[il].as_mut().unwrap().table[e] = slot as i32;
+            touched.push(il);
+        }
+        touched.sort();
+        touched.dedup();
+        for il in touched { self.sync_table(gpu, il)?; }
+        Ok(())
+    }
+
+    /// `swap` with the uploads on the copy thread: an evicted expert leaves its table at once (its slot is no longer
+    /// read), the incoming one joins its table when its copy has landed (`poll`). Experts and slots of swaps still in
+    /// flight sit this one out.
+    fn swap_async(&mut self, m: &Model, gpu: &dyn Backend, max_swaps: usize) -> anyhow::Result<()> {
+        self.poll(m, gpu)?;
+        // The copies overwrite evicted slots on another queue: no kernel queued before may still read them.
+        gpu.sync()?;
+        let n = self.n_expert;
+        let busy_e: std::collections::HashSet<usize> = self.inflight.values().map(|&(il, e, ..)| il * n + e).collect();
+        let busy_s: std::collections::HashSet<(usize, usize)> = self.inflight.values().map(|&(.., p, s)| (p, s)).collect();
+        let mut touched = Vec::new();
+        for p in 0..self.pools.len() {
+            let mut hot: Vec<usize> = Vec::new();
+            for (il, l) in self.layers.iter().enumerate() {
+                let Some(l) = l.as_ref().filter(|l| l.pool == p) else { continue };
+                hot.extend((0..n).filter(|&e| l.table[e] < 0).map(|e| il * n + e).filter(|i| !busy_e.contains(i)));
+            }
+            smallest(&mut hot, max_swaps, |&a, &b| self.counts[b].total_cmp(&self.counts[a]));
+            let cnt = |s: usize, me: &Self| { let (il, e) = me.pools[p].owner[s]; me.counts[il * n + e] };
+            let mut cold: Vec<usize> = (0..self.pools[p].owner.len()).filter(|&s| !busy_s.contains(&(p, s))).collect();
+            smallest(&mut cold, max_swaps, |&a, &b| cnt(a, self).total_cmp(&cnt(b, self)));
+            for (&h, &slot) in hot.iter().zip(&cold).take(max_swaps) {
+                if self.counts[h] < 1.5 * cnt(slot, self) + 2.0 { break; }
+                let (oil, oe) = self.pools[p].owner[slot];
+                self.layers[oil].as_mut().unwrap().table[oe] = -1;
+                touched.push(oil);
+                let (il, e) = (h / n, h % n);
+                self.pools[p].owner[slot] = (il, e);
+                let base = self.pools[p].buf.addr() + (slot * self.pools[p].slot_bytes) as u64;
+                self.submit_upload(m, il, e, p, slot, base)?;
+            }
+        }
+        touched.sort();
+        touched.dedup();
+        for il in touched { self.sync_table(gpu, il)?; }
+        Ok(())
+    }
+
+    /// Queue the upload of expert `e` of layer `il` into `slot` of pool `p` (at device address `base`).
+    fn submit_upload(&mut self, m: &Model, il: usize, e: usize, p: usize, slot: usize, base: u64) -> anyhow::Result<()> {
+        let n = self.n_expert;
+        let mats = self.layers[il].as_ref().unwrap().mats;
+        let mut parts = Vec::with_capacity(MATS.len());
+        for (i, mat) in mats.iter().enumerate() {
+            if mat.bytes == 0 { continue; }
+            let Some(t) = expert_mat(m, il, i)?.map(|t| t.expert(e, n).data) else { continue };
+            debug_assert_eq!(t.len(), mat.bytes);
+            parts.push((t.as_ptr() as usize, t.len(), base + mat.off as u64));
+        }
+        let id = self.next_up;
+        self.next_up += 1;
+        self.inflight.insert(id, (il, e, p, slot));
+        self.up.as_mut().unwrap().submit(id, parts);
+        self.swaps += 1;
+        Ok(())
+    }
+
     fn swap(&mut self, m: &Model, gpu: &dyn Backend, max_swaps: usize) -> anyhow::Result<()> {
+        self.drain(m, gpu)?;
         let n = self.n_expert;
         for p in 0..self.pools.len() {
             let mut hot: Vec<usize> = (0..self.counts.len())
@@ -1022,7 +1175,7 @@ mod tests {
             table_dev: Buf::new(0, 4 * n, ()),
             host: None,
         })).collect();
-        let mut c = ExpertCache { pools: vec![pool], specs: vec![(128, layers * n)], margin: 0, full: (layers * n * 128, layers * n), layers: ls, n_expert: n, evict: None, counts: vec![0.0; layers * n],
+        let mut c = ExpertCache { up: None, inflight: Default::default(), next_up: 0, pools: vec![pool], specs: vec![(128, layers * n)], margin: 0, full: (layers * n * 128, layers * n), layers: ls, n_expert: n, evict: None, counts: vec![0.0; layers * n],
             long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, swaps: 0, mapped: false, arena: false };
         for il in 0..layers {
             for e in 0..resident {
@@ -1056,6 +1209,7 @@ mod tests {
             host: Some(*h),
         })).collect();
         let mut c = ExpertCache {
+            up: None, inflight: Default::default(), next_up: 0,
             pools: vec![], specs: vec![], margin: 0, full: (0, 0), layers, n_expert: 4, counts: vec![0.0; 8], long: vec![0.0; 8],
             prompt: vec![0.0; 8], steady: 1.0, profile: None, recorded: false, swaps: 0, mapped: true, evict: None, arena: false,
         };

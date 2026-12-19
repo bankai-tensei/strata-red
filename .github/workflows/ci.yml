@@ -2,8 +2,8 @@
 name: ci
 on:
   push:
-    branches: [main]
-  pull_request:
+    branches: [main, strata-red]
+  pull_request:  # every target branch, strata-red included
 permissions:
   contents: read
 jobs:

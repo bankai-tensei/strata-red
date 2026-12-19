@@ -92,7 +92,7 @@ pub fn read_request_limited(r: &mut impl BufRead, max_body: usize, big: &dyn Fn(
             "x-api-key" if auth.is_empty() => auth = format!("Bearer {v}"),
             "content-type" => {
                 let ty = v.split(';').next().unwrap_or_default().trim();
-                json = v.starts_with("application/json");
+                json = ty.eq_ignore_ascii_case("application/json");
                 form = ty.eq_ignore_ascii_case("application/x-www-form-urlencoded");
             }
             "forwarded" | "x-real-ip" => proxied = true,
@@ -769,7 +769,8 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
     };
     let num = |k: &str, ok: fn(f64) -> bool, want: &str| match &v[k] {
         Value::Null => Ok(None),
-        x => x.as_f64().filter(|&f| ok(f)).map(|f| Some(f as f32)).with_context(|| format!("{k} must be {want}")),
+        x => x.as_f64().filter(|&f| ok(f)).map(|f| f as f32)
+            .filter(|&f| f.is_finite() && ok(f64::from(f))).map(Some).with_context(|| format!("{k} must be {want}")),
     };
     let max_tokens = int("max_completion_tokens", 1)?.or(int("max_tokens", 1)?).map(|n| n as usize);
     if int("n", 1)?.is_some_and(|n| n != 1) { bail!("only n = 1 is supported"); }
@@ -899,6 +900,46 @@ impl ChatRequest {
     }
 }
 
+/// `GET /slots` as `who` may see it: an admin key (or no keys at all) gets every slot, a customer key only the
+/// slots it owns, so it cannot read another key's owner id or cached prompt length.
+pub fn slots_for(mut v: serde_json::Value, who: Option<&Who>) -> serde_json::Value {
+    if who.is_some_and(|w| w.admin) { return v; }
+    let id = who.map_or(u64::MAX, |w| w.id);
+    if let Some(a) = v["slots"].as_array_mut() { a.retain(|x| x["owner"].as_u64() == Some(id)); }
+    v
+}
+
+/// Inline `GET /slots` answer from the model thread's last snapshot (used at `--parallel 1` on the connection thread
+/// so polling does not queue behind an active reply). Matches `handle()`'s status codes: 503 while no model is loaded,
+/// loading or auto-unloaded, 501 when a loaded CPU/own-backend model exposes no slot state, and 200 otherwise.
+pub fn inline_slots_reply(st: &Stats, who: Option<&Who>) -> (&'static str, Value) {
+    if st.model.is_none() || st.loading || st.unloaded {
+        return ("503 Service Unavailable", serde_json::json!({"error": {"message": "no model loaded", "type": "server_error"}}));
+    }
+    if st.slot_list.is_empty() {
+        return ("501 Not Implemented", serde_json::json!({"error": {"message": "slot state is not available for this model", "type": "not_supported_error"}}));
+    }
+    let mut slots = st.slot_list.clone();
+    // One slot at `--parallel 1`: busy while a reply runs.
+    if let Some(l) = slots.last_mut() { l.is_processing = st.busy > 0; }
+    ("200 OK", slots_for(serde_json::json!({"slots": slots, "n_slots": slots.len()}), who))
+}
+
+/// One slot's llama-server `/slots` record, published by the model thread into `Stats` so a connection thread can
+/// answer `GET /slots` without queueing behind an in-flight generation (gputaskman polls it; at `--parallel 1` the
+/// model thread is busy generating, so a `/slots` that enqueued would block until the reply finishes).
+#[derive(Clone, serde::Serialize)]
+pub struct SlotSnapshot {
+    pub id: usize,
+    pub n_ctx: usize,
+    pub is_processing: bool,
+    pub n_ctx_processed: usize,
+    pub n_cache_tokens: usize,
+    pub owner: u64,
+    pub search_start: u64,
+    pub n_evaluated_tokens: u64,
+}
+
 /// What the chat page's side panel shows about the server, kept by the request loop and answered by the reader
 /// threads (`GET /api/stats`), so it is current while a reply is generated or a model loads.
 #[derive(Clone, serde::Serialize)]
@@ -938,6 +979,11 @@ pub struct Stats {
     /// Replies being generated, and their tokens so far.
     pub busy: usize,
     pub live_tokens: usize,
+    /// Every slot's llama-server record, published by the model thread (`publish_slots`) so a connection thread can
+    /// answer `GET /slots` from shared state without queueing behind an in-flight generation. `None` before a model
+    /// loads. Kept out of the `/api/stats` JSON (the panel reads `slots` for the count alone); only `/slots` reads it.
+    #[serde(skip)]
+    pub slot_list: Vec<SlotSnapshot>,
     /// "idle", "loading" (a model loads), "reading" (a prompt prefills) or "generating" (a reply decodes).
     pub state: &'static str,
     /// Prompt tokens of the newest in-flight request, how many the model actually processed (prefix-cache hits
@@ -1135,6 +1181,7 @@ impl Default for Stats {
             model: None, file: String::new(), loading: false, unloaded: false, backend: String::new(),
             device: String::new(), ctx: 0, ctx_train: None, slots: 0, own: false, efforts: Vec::new(),
             vram: None, ram_cap: None, experts: None, drafts: None, draft_kind: None, busy: 0, live_tokens: 0,
+            slot_list: Vec::new(),
             state: "idle", live_prompt: 0, live_prompt_read: 0, live_prefill_tok_s: 0.0,
             prefill_base: 0, prefill_started: None,
             requests: 0, prompt_tokens: 0, cached_tokens: 0, completion_tokens: 0, recent: Default::default(),
